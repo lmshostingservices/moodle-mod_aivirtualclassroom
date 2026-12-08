@@ -100,7 +100,7 @@ function aivirtualclassroom_guest_token(
 if ($refresh) {
     header('Content-Type: application/json');
     header('Cache-Control: no-store');
-    $uid = optional_param('uid', '', PARAM_RAW_TRIMMED);
+    $uid = optional_param('uid', '', PARAM_ALPHANUMEXT);
     if ($blocked !== null || !meet::is_configured() || !preg_match('~^g-[A-Za-z0-9]{12}$~', $uid)) {
         http_response_code(403);
         echo json_encode(['error' => 'access']);
