@@ -93,9 +93,16 @@ $head = [get_string('fullname'), get_string('minutesattended', 'mod_aivirtualcla
 if ($download) {
     $csv = new csv_export_writer();
     $csv->set_filename(clean_filename(format_string($aivirtualclassroom->name) . '-attendance'));
-    $csv->add_data($head);
+    // A cell starting with = + - @ (or a tab or return) would run as a formula when the file is opened in a
+    // spreadsheet, and names come from users. Such text cells get a leading apostrophe; numbers stay numbers.
+    $safe = function (array $row): array {
+        return array_map(function ($v) {
+            return is_string($v) && $v !== '' && !is_numeric($v) && strpbrk($v[0], "=+-@\t\r") !== false ? "'" . $v : $v;
+        }, $row);
+    };
+    $csv->add_data($safe($head));
     foreach ($rows as $r) {
-        $csv->add_data($r);
+        $csv->add_data($safe(array_values((array)$r)));
     }
     $csv->download_file();
     exit;

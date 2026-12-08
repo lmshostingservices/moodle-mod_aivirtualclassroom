@@ -60,7 +60,7 @@ if ($_FILES['file']['size'] > pptx::MAX_BYTES) {
 }
 
 try {
-    [$type, $data, $pages] = pptx::convert($_FILES['file']['tmp_name'], $ext);
+    [, $data, $pages] = pptx::convert($_FILES['file']['tmp_name'], $ext);
 } catch (\moodle_exception $e) {
     $fail($e->getMessage(), 502);
 } catch (\Throwable $e) {
@@ -68,8 +68,9 @@ try {
     $fail(get_string('pptx_failed', 'mod_aivirtualclassroom'), 502);
 }
 
-header('Content-Type: ' . ($type === 'show' ? 'image/svg+xml' : 'application/pdf'));
-header('X-LiveLab-Type: ' . $type);
+// Every conversion returns a PDF; the room shows it in its sandboxed PDF viewer.
+header('Content-Type: application/pdf');
+header('X-LiveLab-Type: pdf');
 header('X-LiveLab-Pages: ' . $pages);
 header('Content-Length: ' . strlen($data));
 header('Cache-Control: no-store');

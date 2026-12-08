@@ -482,8 +482,59 @@ function send(msg) {
   if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(msg));
 }
 
-function connect() {
-  const ws = new WebSocket(W.replace(/^http/, 'ws') + '/ws?token=' + encodeURIComponent(C.token));
+// ------------------------------------------------------------------ join token renewal
+// Join tokens last an hour. Moodle renews them every 15 minutes while the class is open and checks access each
+// time, so someone who is unenrolled, loses the teacher role, or whose guest link was replaced cannot rejoin or
+// keep using the class services for long. Reconnects keep the token the connection was made with while it is
+// still valid, so the service recognises the same person coming back and drops their old connection.
+const Token = {
+  lost: false,
+  ws: null,
+  exp(token) {
+    try {
+      const p = String(token || '').split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      return Number(JSON.parse(atob(p)).exp) || 0;
+    } catch (e) {
+      return 0;
+    }
+  },
+  fresh(token, margin = 60) {
+    return Token.exp(token) > Date.now() / 1000 + margin;
+  },
+  async renew() {
+    if (!C.tokenUrl || Token.lost || S.left || S.ended) return;
+    const body = new URLSearchParams();
+    if (C.sesskey) body.set('sesskey', C.sesskey);
+    if (ME.guest) {
+      body.set('uid', ME.uid);
+      body.set('name', ME.name);
+    }
+    try {
+      const r = await fetch(C.tokenUrl, { method: 'POST', credentials: 'same-origin', body });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.token) C.token = j.token;
+      else if (r.status === 403) Token.lost = true;
+    } catch (e) {
+      // Offline for a moment: try again at the next renewal or reconnect.
+    }
+  },
+  /** The token to (re)connect with. */
+  async forSocket() {
+    if (Token.fresh(Token.ws)) return Token.ws;
+    if (!Token.fresh(C.token)) await Token.renew();
+    Token.ws = C.token;
+    return Token.ws;
+  },
+};
+setInterval(() => Token.renew(), 15 * 60 * 1000);
+
+async function connect() {
+  const token = Token.lost ? '' : await Token.forSocket();
+  if (Token.lost) {
+    S.ended = true;
+    return overlay(T('js_accessended'), T('js_accessendedtext'), true);
+  }
+  const ws = new WebSocket(W.replace(/^http/, 'ws') + '/ws?token=' + encodeURIComponent(token));
   S.ws = ws;
   ws.onmessage = (e) => {
     try {

@@ -34,6 +34,7 @@ $aivirtualclassroom = $DB->get_record('aivirtualclassroom', ['id' => $cm->instan
 require_login($course, false, $cm);
 $context = context_module::instance($cm->id);
 require_capability('mod/aivirtualclassroom:view', $context);
+require_capability('mod/aivirtualclassroom:viewrecordings', $context);
 $rec = $DB->get_record(
     'aivirtualclassroom_rec',
     ['id' => $rid, 'aivirtualclassroomid' => $aivirtualclassroom->id],
@@ -49,7 +50,8 @@ $PAGE->activityheader->set_attrs(['description' => '', 'hidecompletion' => true]
 echo $OUTPUT->header();
 echo $OUTPUT->heading(get_string('recordingof', 'mod_aivirtualclassroom', userdate($rec->timestarted ?: $rec->timecreated)), 3);
 echo html_writer::tag('video', '', [
-    'src' => meet::playback_url($rec->storagekey),
+    // The watch link lasts the recording's length plus an hour (1 to 4 hours), so it is of little use passed on.
+    'src' => meet::playback_url($rec->storagekey, false, min(14400, max(3600, (int)$rec->seconds + 3600))),
     'controls' => 'controls',
     'preload' => 'metadata',
     'playsinline' => 'playsinline',
@@ -57,7 +59,7 @@ echo html_writer::tag('video', '', [
 ]);
 echo html_writer::div(
     html_writer::link(
-        meet::playback_url($rec->storagekey, true),
+        meet::playback_url($rec->storagekey, true, 900),
         get_string('download'),
         ['class' => 'btn btn-secondary mr-2 me-2']
     ) .

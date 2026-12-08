@@ -29,6 +29,7 @@ require_once($CFG->libdir . '/completionlib.php');
 
 $id = required_param('id', PARAM_INT);
 $deleterec = optional_param('deleterec', 0, PARAM_INT);
+$newguestlink = optional_param('newguestlink', 0, PARAM_BOOL);
 $confirm = optional_param('confirm', 0, PARAM_BOOL);
 
 [$course, $cm] = get_course_and_cm_from_cmid($id, 'aivirtualclassroom');
@@ -44,12 +45,18 @@ $PAGE->set_heading(format_string($course->fullname));
 
 $canmoderate = has_capability('mod/aivirtualclassroom:moderate', $context);
 
+// Replace the guest invite link (moderators): the old link stops working at once.
+if ($newguestlink && $canmoderate && $aivirtualclassroom->guestaccess && confirm_sesskey()) {
+    meet::rotate_guest_key($aivirtualclassroom->id);
+    redirect($url, get_string('guestlinkrenewed', 'mod_aivirtualclassroom'), null, \core\output\notification::NOTIFY_SUCCESS);
+}
+
 // Delete a recording (moderators).
 if ($deleterec && $canmoderate) {
     $rec = $DB->get_record('aivirtualclassroom_rec', ['id' => $deleterec,
         'aivirtualclassroomid' => $aivirtualclassroom->id], '*', MUST_EXIST);
     if ($confirm && confirm_sesskey()) {
-        meet::delete_remote($rec->storagekey);
+        meet::delete_remote_many([$rec->storagekey]);
         $DB->delete_records('aivirtualclassroom_rec', ['id' => $rec->id]);
         redirect($url, get_string('recordingdeleted', 'mod_aivirtualclassroom'), null, \core\output\notification::NOTIFY_SUCCESS);
     }
@@ -140,6 +147,22 @@ if ($canmoderate && $aivirtualclassroom->guestaccess && $aivirtualclassroom->gue
             ),
             'input-group'
         ),
+        'mb-2',
+        ['style' => 'max-width:720px']
+    );
+    $validity = $aivirtualclassroom->timeopen ? get_string('guestlinkvalidity', 'mod_aivirtualclassroom', (object)[
+        'from' => userdate($aivirtualclassroom->timeopen - meet::EARLY_JOIN),
+        'until' => userdate($aivirtualclassroom->timeopen + $aivirtualclassroom->duration * 60 + meet::GUEST_GRACE),
+    ]) : get_string('guestlinkvalidity_open', 'mod_aivirtualclassroom');
+    $renew = new single_button(
+        new moodle_url($url, ['newguestlink' => 1]),
+        get_string('guestlinknew', 'mod_aivirtualclassroom'),
+        'post'
+    );
+    $renew->class = 'd-inline-block';
+    $renew->add_action(new confirm_action(get_string('guestlinknew_confirm', 'mod_aivirtualclassroom')));
+    echo html_writer::div(
+        html_writer::span($validity, 'text-muted small me-2 mr-2') . $OUTPUT->render($renew),
         'mb-3',
         ['style' => 'max-width:720px']
     );
@@ -242,7 +265,16 @@ if ($links) {
 }
 
 // Recordings.
-$recs = $DB->get_records('aivirtualclassroom_rec', ['aivirtualclassroomid' => $aivirtualclassroom->id], 'timecreated DESC');
+$canrecordings = has_capability('mod/aivirtualclassroom:viewrecordings', $context);
+$recs = !$canrecordings ? [] : $DB->get_records(
+    'aivirtualclassroom_rec',
+    ['aivirtualclassroomid' => $aivirtualclassroom->id],
+    'timecreated DESC'
+);
+if (!$canrecordings) {
+    echo $OUTPUT->footer();
+    exit;
+}
 echo $OUTPUT->heading(get_string('recordings', 'mod_aivirtualclassroom'), 3);
 if (!$recs) {
     echo html_writer::tag('p', get_string('norecordings', 'mod_aivirtualclassroom'), ['class' => 'text-muted']);

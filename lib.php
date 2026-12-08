@@ -122,10 +122,10 @@ function aivirtualclassroom_delete_instance($id) {
     if (!$aivirtualclassroom = $DB->get_record('aivirtualclassroom', ['id' => $id])) {
         return false;
     }
-    if (\mod_aivirtualclassroom\local\meet::is_configured()) {
-        foreach ($DB->get_records('aivirtualclassroom_rec', ['aivirtualclassroomid' => $id]) as $rec) {
-            \mod_aivirtualclassroom\local\meet::delete_remote($rec->storagekey);
-        }
+    // Recordings the service does not confirm as deleted (for example while it is unreachable) are retried later.
+    $keys = $DB->get_fieldset_select('aivirtualclassroom_rec', 'storagekey', 'aivirtualclassroomid = ?', [$id]);
+    if ($keys) {
+        \mod_aivirtualclassroom\local\meet::delete_remote_many($keys);
     }
     foreach (
         ['aivirtualclassroom_att', 'aivirtualclassroom_hand', 'aivirtualclassroom_rec', 'aivirtualclassroom_bo',

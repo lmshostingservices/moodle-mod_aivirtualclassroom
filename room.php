@@ -78,6 +78,7 @@ $config = [
     'notesUrl' => (new moodle_url('/mod/aivirtualclassroom/notes.php', ['id' => $cm->id]))->out(false),
     'exportUrl' => (new moodle_url('/mod/aivirtualclassroom/export.php', ['id' => $cm->id]))->out(false),
     'sesskey' => sesskey(),
+    'tokenUrl' => (new moodle_url('/mod/aivirtualclassroom/token.php', ['id' => $cm->id]))->out(false),
     'cmid' => (int)$cm->id,
     'quizUrl' => $ismod ? (new moodle_url('/mod/aivirtualclassroom/quiz.php', ['id' => $cm->id]))->out(false) : null,
     'guestUrl' => $guesturl,

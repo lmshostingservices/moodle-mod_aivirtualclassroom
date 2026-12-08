@@ -27,8 +27,15 @@ use stdClass;
  * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 class meet {
-    /** @var int Token lifetime for a meeting page (seconds). */
-    const TOKEN_TTL = 43200;
+    /** @var int Token lifetime (seconds). The room page renews it every few minutes while the class is open,
+     * re-checking access each time, so someone who loses access cannot rejoin or use the class services for long. */
+    const TOKEN_TTL = 3600;
+
+    /** @var int How early guests (like students) may join a scheduled class (seconds). */
+    const EARLY_JOIN = 900;
+
+    /** @var int How long after a scheduled class ends its guest link keeps working (seconds). */
+    const GUEST_GRACE = 3600;
 
     /** @var string The AI Virtual Classroom live class service. The same for every LMS Labs client. */
     const WORKER_URL = 'https://lmslivelab.believe-c50.workers.dev';
@@ -367,6 +374,50 @@ class meet {
     }
 
     /**
+     * Can a guest join with this activity's invite link right now? Checks guest access, the course and activity
+     * being visible, access restrictions, and the schedule: guests (like students) may join from 15 minutes
+     * before a scheduled start, and the link stops working an hour after the scheduled end.
+     *
+     * @param stdClass $instance The activity record.
+     * @param \cm_info $cm
+     * @param stdClass $course
+     * @param int|null $now
+     * @return string|null Null if the guest may join, otherwise the language string explaining why not.
+     */
+    public static function guest_block_reason(stdClass $instance, \cm_info $cm, stdClass $course, ?int $now = null): ?string {
+        $now = $now ?? time();
+        if (empty($instance->guestaccess) || empty($instance->guestkey) || !$course->visible || !$cm->visible) {
+            return 'guestlinkinvalid';
+        }
+        if (!empty($cm->availability) && !(new \core_availability\info_module($cm))->is_available_for_all()) {
+            return 'guestlinkinvalid';
+        }
+        if (!empty($instance->timeopen)) {
+            if ($now < $instance->timeopen - self::EARLY_JOIN) {
+                return 'guestlinkearly';
+            }
+            if ($now > $instance->timeopen + (int)$instance->duration * 60 + self::GUEST_GRACE) {
+                return 'guestlinkexpired';
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Give an activity a new guest invite key. The old link stops working, and guests already in class cannot
+     * renew their token with it, so they drop out within the token lifetime and cannot rejoin.
+     *
+     * @param int $instanceid
+     * @return string The new key.
+     */
+    public static function rotate_guest_key(int $instanceid): string {
+        global $DB;
+        $key = random_string(32);
+        $DB->update_record('aivirtualclassroom', (object)['id' => $instanceid, 'guestkey' => $key, 'timemodified' => time()]);
+        return $key;
+    }
+
+    /**
      * A ready-to-send guest invitation (class name, time, link and how to join) for teachers to paste into an email or chat.
      *
      * @param \stdClass $instance The activity record.
@@ -424,6 +475,33 @@ class meet {
         $res = $curl->post(self::worker_url() . '/rec/delete', $body);
         $info = $curl->get_info();
         return !empty($info['http_code']) && $info['http_code'] == 200 && strpos((string)$res, '"ok":true') !== false;
+    }
+
+    /**
+     * Delete recordings from storage now, and queue a retry for any the service did not confirm (for example
+     * when it is unreachable while an activity or course is deleted), so nothing is left in storage.
+     *
+     * @param string[] $keys
+     * @return int Number of recordings that still need deleting (queued for retry).
+     */
+    public static function delete_remote_many(array $keys): int {
+        $failed = [];
+        foreach ($keys as $key) {
+            try {
+                $ok = self::is_configured() && self::delete_remote($key);
+            } catch (\Throwable $e) {
+                $ok = false;
+            }
+            if (!$ok) {
+                $failed[] = $key;
+            }
+        }
+        if ($failed) {
+            $task = new \mod_aivirtualclassroom\task\delete_remote_recordings();
+            $task->set_custom_data(['keys' => array_values($failed)]);
+            \core\task\manager::queue_adhoc_task($task);
+        }
+        return count($failed);
     }
 
     /**
@@ -665,7 +743,14 @@ class meet {
                     $params = ['aivirtualclassroomid' => $aivirtualclassroom->id, 'session' => (int)($ev->session ?? 0),
                         'roomkey' => $roomkey];
                     $row = $DB->get_record('aivirtualclassroom_snote', $params);
-                    $fields = ['roomname' => substr(clean_param((string)($ev->name ?? ''), PARAM_TEXT), 0, 255),
+                    // Notes event ids end in the notes version (n-<session>-<room>-<version>). An older or repeated
+                    // delivery must never overwrite newer notes.
+                    $version = preg_match('~-(\d+)$~', $eid, $vm) ? (int)$vm[1] : 0;
+                    if ($row && $version && $version <= (int)$row->version) {
+                        break;
+                    }
+                    $fields = ['version' => $version,
+                        'roomname' => substr(clean_param((string)($ev->name ?? ''), PARAM_TEXT), 0, 255),
                         'content' => clean_param(
                             (string)($ev->text ?? ''),
                             PARAM_TEXT

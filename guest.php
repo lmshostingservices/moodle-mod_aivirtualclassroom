@@ -25,8 +25,10 @@
 
 // phpcs:disable moodle.Files.RequireLogin.Missing -- access is granted by the secret invite key.
 // Public on purpose: external guests have no Moodle account, so there is no require_login().
-// Access needs the activity's secret guest key (k), guests must be enabled on the activity,
-// and the guest gets a short-lived token with the guest role only.
+// Access needs the activity's secret guest key (k), guests must be enabled on the activity, the course and
+// activity must be visible with no access restriction that would keep anyone out, and a scheduled class must be
+// open (from 15 minutes before the start until an hour after the end). The guest gets a short-lived token with
+// the guest role only, renewed here (refresh=1) while the link stays valid.
 define('NO_MOODLE_COOKIES', true);
 
 require(__DIR__ . '/../../config.php');
@@ -36,14 +38,80 @@ use mod_aivirtualclassroom\local\meet;
 $id = required_param('id', PARAM_INT);
 $key = required_param('k', PARAM_ALPHANUM);
 $name = trim(optional_param('name', '', PARAM_TEXT));
+$refresh = optional_param('refresh', 0, PARAM_BOOL);
 
 $cm = get_coursemodule_from_id('aivirtualclassroom', $id, 0, false, MUST_EXIST);
+$course = get_course($cm->course);
+$cminfo = get_fast_modinfo($course)->get_cm($cm->id);
 $aivirtualclassroom = $DB->get_record('aivirtualclassroom', ['id' => $cm->instance], '*', MUST_EXIST);
 $context = context_module::instance($cm->id);
-if (
-    !$cm->visible || empty($aivirtualclassroom->guestaccess) || empty($aivirtualclassroom->guestkey) ||
-        !hash_equals($aivirtualclassroom->guestkey, $key) || !meet::is_configured()
-) {
+$keyok = !empty($aivirtualclassroom->guestkey) && hash_equals((string)$aivirtualclassroom->guestkey, $key);
+$blocked = $keyok ? meet::guest_block_reason($aivirtualclassroom, $cminfo, $course) : 'guestlinkinvalid';
+
+/**
+ * The guest's name as shown in class: what they typed, with "(Guest)" added so nobody can pass as staff.
+ *
+ * @param string $typed
+ * @return string
+ */
+function aivirtualclassroom_guest_name(string $typed): string {
+    $suffix = ' (' . get_string('guest') . ')';
+    $typed = trim($typed);
+    if (
+        core_text::strlen($typed) > core_text::strlen($suffix) &&
+            core_text::substr($typed, -core_text::strlen($suffix)) === $suffix
+    ) {
+        $typed = trim(core_text::substr($typed, 0, -core_text::strlen($suffix)));
+    }
+    return core_text::substr($typed, 0, 60) . $suffix;
+}
+
+/**
+ * A guest join token for this activity.
+ *
+ * @param stdClass $cm
+ * @param context_module $context
+ * @param stdClass $instance
+ * @param stdClass $course
+ * @param stdClass $guest Object with id and name.
+ * @return string
+ */
+function aivirtualclassroom_guest_token(
+    $cm,
+    context_module $context,
+    stdClass $instance,
+    stdClass $course,
+    stdClass $guest
+): string {
+    return meet::join_token(
+        $cm,
+        $context,
+        $guest,
+        '',
+        $instance->videopolicy,
+        'guest',
+        (int)$instance->waitingroom >= 1,
+        (string)$instance->keyterms,
+        format_string($course->fullname)
+    );
+}
+
+// Token renewal from the class page (POST, no Moodle session): only while the link is still valid.
+if ($refresh) {
+    header('Content-Type: application/json');
+    header('Cache-Control: no-store');
+    $uid = optional_param('uid', '', PARAM_RAW_TRIMMED);
+    if ($blocked !== null || !meet::is_configured() || !preg_match('~^g-[A-Za-z0-9]{12}$~', $uid)) {
+        http_response_code(403);
+        echo json_encode(['error' => 'access']);
+        die;
+    }
+    $guest = (object)['id' => $uid, 'name' => aivirtualclassroom_guest_name(optional_param('name', '', PARAM_TEXT))];
+    echo json_encode(['token' => aivirtualclassroom_guest_token($cm, $context, $aivirtualclassroom, $course, $guest)]);
+    die;
+}
+
+if (!$keyok || $blocked === 'guestlinkinvalid' || !meet::is_configured()) {
     throw new moodle_exception('guestlinkinvalid', 'mod_aivirtualclassroom');
 }
 
@@ -55,22 +123,13 @@ $PAGE->set_title(format_string($aivirtualclassroom->name));
 
 // Joining is a plain GET, like opening the invite link: it changes nothing in Moodle and only issues a
 // short-lived guest token, so there is no form submission to protect (and no session for a sesskey).
-if ($name !== '') {
-    $guest = (object)['id' => 'g-' . random_string(12), 'name' => core_text::substr($name, 0, 60) . ' (' .
-        get_string('guest') . ')'];
+if ($name !== '' && $blocked === null) {
+    $guest = (object)['id' => 'g-' . random_string(12), 'name' => aivirtualclassroom_guest_name($name)];
     $config = [
         'worker' => meet::worker_url(),
-        'token' => meet::join_token(
-            $cm,
-            $context,
-            $guest,
-            '',
-            $aivirtualclassroom->videopolicy,
-            'guest',
-            (int)$aivirtualclassroom->waitingroom >= 1,
-            (string)$aivirtualclassroom->keyterms,
-            format_string(get_course($cm->course)->fullname)
-        ),
+        'token' => aivirtualclassroom_guest_token($cm, $context, $aivirtualclassroom, $course, $guest),
+        'tokenUrl' => (new moodle_url('/mod/aivirtualclassroom/guest.php', ['id' => $cm->id, 'k' => $key, 'refresh' => 1]))
+            ->out(false),
         'videoPolicy' => $aivirtualclassroom->videopolicy,
         'myNotes' => '',
         'notesUrl' => null,
@@ -93,6 +152,20 @@ if ($name !== '') {
 
 echo $OUTPUT->header();
 echo $OUTPUT->heading(format_string($aivirtualclassroom->name));
+if ($blocked === 'guestlinkearly') {
+    echo $OUTPUT->notification(get_string(
+        'guestlinkearly',
+        'mod_aivirtualclassroom',
+        userdate($aivirtualclassroom->timeopen - meet::EARLY_JOIN)
+    ), 'info');
+    echo $OUTPUT->footer();
+    die;
+}
+if ($blocked !== null) {
+    echo $OUTPUT->notification(get_string($blocked, 'mod_aivirtualclassroom'), 'warning');
+    echo $OUTPUT->footer();
+    die;
+}
 echo html_writer::start_tag('form', ['method' => 'get', 'action' => $url->out_omit_querystring(), 'class' => 'mt-3']);
 echo html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'id', 'value' => $cm->id]);
 echo html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'k', 'value' => $key]);

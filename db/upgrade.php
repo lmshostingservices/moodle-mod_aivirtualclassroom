@@ -29,5 +29,18 @@
  * @return bool
  */
 function xmldb_aivirtualclassroom_upgrade($oldversion) {
+    global $DB;
+    $dbman = $DB->get_manager();
+
+    if ($oldversion < 2026121303) {
+        // Shared notes remember their version, so a repeated or old delivery never overwrites newer notes.
+        $table = new xmldb_table('aivirtualclassroom_snote');
+        $field = new xmldb_field('version', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0', 'editedby');
+        if (!$dbman->field_exists($table, $field)) {
+            $dbman->add_field($table, $field);
+        }
+        upgrade_mod_savepoint(true, 2026121303, 'aivirtualclassroom');
+    }
+
     return true;
 }

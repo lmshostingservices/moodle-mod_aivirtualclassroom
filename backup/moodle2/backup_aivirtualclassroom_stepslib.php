@@ -62,7 +62,7 @@ class backup_aivirtualclassroom_activity_structure_step extends backup_activity_
         $note = new backup_nested_element('note', ['id'], ['userid', 'content', 'timemodified']);
         $snotes = new backup_nested_element('sharednotes');
         $snote = new backup_nested_element('sharednote', ['id'], [
-            'session', 'roomkey', 'roomname', 'content', 'editedby', 'timemodified',
+            'session', 'roomkey', 'roomname', 'content', 'editedby', 'version', 'timemodified',
         ]);
 
         $root->add_child($atts);

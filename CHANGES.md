@@ -1,5 +1,27 @@
 # Changes
 
+## 2.8.1 (2026121303)
+Security hardening after an independent review. Nothing to set up: upgrade as usual. Teachers will notice the new guest link controls.
+
+**Guest invite links**
+- A **New guest link** button on the activity page replaces the link at once. The old link stops working, and guests who had it cannot rejoin or renew their access.
+- For a scheduled class, the link works from 15 minutes before the start (the same rule as students) until an hour after the scheduled end. Before that, guests see when they can join; after it, that the invite has expired. The activity page shows the window.
+- The link only works while the course and the activity are visible and no access restriction would keep people out.
+- "(Guest)" is always added to a guest's name, so a guest cannot appear as a teacher.
+
+**Class access**
+- Class access tokens now last 1 hour instead of 12. Moodle renews them every 15 minutes while the class is open and checks access each time, so a learner who is unenrolled, a teacher whose rights are removed, or a guest whose link was replaced cannot rejoin or keep using class services (AI notes, files, recordings) for more than an hour. A renewed token carries the person's current role. A brief Moodle login lapse does not interrupt the class.
+
+**Recordings**
+- New permission **See and watch class recordings** (`mod/aivirtualclassroom:viewrecordings`), given to the same roles as before. Remove it from a role to hide recordings from it.
+- Watch links last the recording's length plus an hour (1 to 4 hours) and download links 15 minutes, so a copied link is of little use.
+- Recordings that the storage service cannot delete when an activity or a single recording is deleted are retried automatically by a Moodle task instead of being left in storage.
+
+**Other**
+- Shared notes remember their version, so a repeated or old delivery from the class service can never overwrite newer notes.
+- The attendance CSV guards against spreadsheet formulas: text starting with = + - or @ is saved as plain text.
+- Removed an unused slide conversion branch.
+
 ## 2.8.0 (2026121302)
 Follows the shared LMS Labs meeting client releases 2026-12-08.2 to 2026-12-08.4.
 - **Video quality choice.** Everyone can choose their camera quality in the camera menu: Auto (teachers 1080p, students 720p, as before), 720p HD, 1080p Full HD or 4K Ultra HD. The choice is kept on each computer. Options the camera can't do are greyed out, and a message says what is really sent.
