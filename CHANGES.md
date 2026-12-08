@@ -1,5 +1,40 @@
 # Changes
 
+## 2.7.0 (2026121300)
+Brings the meeting room up to date with the shared LMS Labs meeting client (Virtual Meeting release 2026-12-08.1). Moodle features (course planning page for breakout rooms, LMS Labs credit, roles, language strings) are unchanged.
+
+**Privacy and stability**
+- If a background effect is on but cannot run, video pauses and the person chooses "Continue without it" or "Keep camera off". The room is never sent unblurred by mistake. The join screen keeps its local preview with a notice.
+- Camera effects keep a full frame rate when the browser stops painting the window, and every drawn frame is sent.
+- Coming back from another tab restarts paused or black videos and a stopped camera or microphone.
+
+**Sound**
+- AI background-noise removal (RNNoise, runs in the browser) on by default, with a speech gate that follows each microphone's noise floor. The Sound menu shows whether the filter is on, waiting or failed.
+- Microphone, speaker and camera choice in the mic and camera menus, remembered on each computer.
+- Learners join muted when 5 or more people are already in the room (teachers excepted).
+
+**Screen sharing with sound**
+- Chrome and Edge can share tab or system audio with the screen (stereo, 128 kbps). Firefox and Safari share the picture only. Shared sound is included in recordings.
+
+**Captions**
+- Faster captions: shorter phrases, a 12 s upload limit, instant on-device translation in Chrome and Edge, replaced by the server's translation.
+
+**Connection and video**
+- Connection details panel (More menu): quality, round trip, jitter, loss, freezes, frame rates, video server; post to chat or copy.
+- Received video quality drops one step on an unsteady connection and comes back by itself. Slow webcams are asked for 360p at 30 fps.
+- Software graphics are detected; effects that slow video under 8 fps are switched off with an explanation.
+
+**Background blur**
+- New blur engine: the person and their headphones stay sharp as one shape, the chair and room are blurred, an empty room is blurred completely. Background picker responds at once.
+
+**Room**
+- Video tiles keep a 16:9 shape and are centred. The More menu is shown at every width.
+- "Wants to join" card for teachers with Admit and Deny, a chime, and a flashing tab title.
+- Raised hands play a two-note sound for others; the board re-lays the tiles when opened or closed.
+- Breakout rooms can also be set up inside the class (2 to 10 rooms, split evenly or shuffle, auto-close), next to the course planning page.
+- Data saver from the weak-connection prompt lasts one class only, with a top-bar chip to turn it off.
+- Fixed: on sites using a translated language pack, the on-device caption translator could be skipped (a browser feature check had become a language string, now removed).
+
 ## 2.6.1 (2026121201)
 - Guest invite page: joining is now a plain link-style (GET) request. It changes nothing in Moodle and has no session to protect, so the page no longer handles a form submission.
 

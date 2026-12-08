@@ -309,6 +309,9 @@ input[type=checkbox]:focus-visible + .sw { outline: 2px solid var(--pencil); out
 /* overlays, join screen, toasts */
 #lm-overlay { position: fixed; inset: 0; background: rgba(8, 13, 11, .86); backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 20px; }
 #lm-overlay.join { background: radial-gradient(900px 500px at 30% 20%, #1d2f28 0%, var(--slate) 70%); }
+/* Screens taller than the window (the join screen on phones) scroll; short ones stay centred. */
+#lm-overlay { overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+#lm-overlay > * { margin: auto; flex-shrink: 0; }
 .lm-card { background: var(--board); border: 1px solid var(--rule); border-radius: 24px; padding: 28px; max-width: 480px; width: 100%; text-align: center; box-shadow: 0 30px 80px rgba(0, 0, 0, .4); }
 .lm-card h2 { margin: 0 0 8px; font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
 .lm-card p { color: var(--fog); margin: 0 0 12px; }
@@ -757,7 +760,7 @@ input[type=search]::-webkit-search-cancel-button:hover { background: var(--chalk
 #lm-bar .lm-btn.end:hover { background: rgba(255,107,94,.16); }
 #lm-bar span.lm-fold2, #lm-bar span.lm-fold-end { display: contents; }
 #lm-bar .lm-more, .lm-pop .lm-more2 { display: none; }
-@media (max-width: 1500px) {
+@media (max-width: 1720px) {
   #lm-bar .lm-fold { display: none; }
   #lm-bar .lm-more { display: contents; }
 }
@@ -775,3 +778,81 @@ input[type=search]::-webkit-search-cancel-button:hover { background: var(--chalk
 #lm-captions .cap.fresh .cin { animation: cap-fresh .35s ease-out; }
 @keyframes cap-fresh { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { #lm-captions .cap.fresh .cin { animation: none; } }
+.lm-bo-set { display: flex; flex-direction: column; gap: 10px; margin: 8px 0; }
+.lm-bo-room { display: flex; flex-direction: column; gap: 6px; padding: 10px; border-radius: 14px; background: var(--raised); }
+.lm-bo-room > input { font-weight: 600; }
+.lm-bo-room .lm-rooms li { align-items: center; gap: 8px; padding: 6px 8px 6px 12px; }
+.lm-bo-room .lm-rooms select { max-width: 45%; }
+
+/* Someone wants to join: a bright card over the meeting, bottom left (top of the screen on phones). */
+.lm-knock { position: fixed; left: 16px; bottom: calc(var(--bar-h) + 16px); z-index: 70; width: min(380px, calc(100vw - 32px)); background: #fff; color: #0f172a;
+  border-radius: 18px; padding: 16px; box-shadow: 0 18px 50px rgba(0, 0, 0, .45), 0 0 0 3px rgba(244, 183, 64, .55); animation: knockin .35s var(--ease); }
+.lm-knock .top { display: flex; align-items: center; gap: 12px; }
+.lm-knock .avs { display: flex; }
+.lm-knock .avs span { width: 44px; height: 44px; border-radius: 50%; color: #fff; font-weight: 700; font-size: 16px; display: inline-flex; align-items: center; justify-content: center; border: 3px solid #fff; margin-left: -10px; }
+.lm-knock .avs span:first-child { margin-left: 0; animation: knockpulse 1.6s ease-in-out infinite; }
+.lm-knock .tx { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.lm-knock .tx b { font-size: 16px; line-height: 1.25; }
+.lm-knock .tx span { font-size: 13px; color: #52607a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lm-knock .x { background: none; color: #64748b; padding: 6px; border-radius: 10px; align-self: flex-start; }
+.lm-knock .x:hover { background: #eef2f7; }
+.lm-knock .act { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.lm-knock .act button { padding: 10px 18px; border-radius: 12px; font-weight: 700; font-size: 15px; }
+.lm-knock .deny { background: #eef2f7; color: #334155; }
+.lm-knock .deny:hover { background: #e2e8f0; }
+.lm-knock .admit { background: var(--pencil); color: var(--pencil-ink); }
+.lm-knock .admit:hover { filter: brightness(1.06); }
+.lm-knock .admit:focus-visible, .lm-knock .deny:focus-visible { outline: 3px solid var(--pencil); outline-offset: 2px; }
+@keyframes knockin { from { opacity: 0; transform: translateY(14px) scale(.97); } to { opacity: 1; transform: none; } }
+@keyframes knockpulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(244, 183, 64, .45); } 50% { box-shadow: 0 0 0 8px rgba(244, 183, 64, 0); } }
+@media (max-width: 640px) { .lm-knock { left: 12px; right: 12px; width: auto; bottom: auto; top: calc(env(safe-area-inset-top, 0px) + 12px); } }
+@media (prefers-reduced-motion: reduce) { .lm-knock, .lm-knock .avs span:first-child { animation: none; } }
+
+/* 2026-11-23.1: device choice in the mic and camera menus; Data saver chip button */
+.lm-menu-head { padding: 8px 14px 4px; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; opacity: .6; }
+.lm-menu-note { padding: 0 14px 10px 46px; font-size: 12px; opacity: .7; }
+.lm-menu-note.warn { color: #ffb020; opacity: 1; }
+.lm-menu-item.lm-dev { gap: 10px; }
+.lm-dev-dot { flex: 0 0 8px; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid currentColor; opacity: .45; }
+.lm-menu-item.sel { font-weight: 600; }
+.lm-menu-item.sel .lm-dev-dot { background: var(--mint); border-color: var(--mint); opacity: 1; }
+.lm-dev-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
+.lm-menu-note { padding: 6px 14px 8px; font-size: 12px; opacity: .7; max-width: 240px; white-space: normal; }
+.lm-chip-btn { cursor: pointer; border: 0; font: inherit; }
+
+/* Connection details panel (2026-11-26.3; class renamed from .lm-net, which is the top-bar speed chip) */
+.lm-conn { position: fixed; right: 16px; bottom: 88px; z-index: 60; width: min(340px, calc(100vw - 32px)); max-height: calc(100vh - 120px); overflow: auto; background: var(--raised); color: var(--chalk); border: 1px solid var(--rule); border-radius: 14px; box-shadow: 0 18px 40px rgba(0, 0, 0, .35); padding: 14px 16px; font-size: 13px; }
+.lm-conn .hd { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.lm-conn .hd b { font-size: 14px; }
+.lm-conn .x { background: none; border: 0; color: var(--fog); font-size: 22px; line-height: 1; cursor: pointer; padding: 0 4px; }
+.lm-conn .q { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 600; margin-bottom: 10px; }
+.lm-conn .q.good { background: rgba(34, 197, 94, .16); color: #4ade80; }
+.lm-conn .q.fair { background: rgba(245, 158, 11, .16); color: #fbbf24; }
+.lm-conn .q.poor { background: rgba(239, 68, 68, .16); color: #f87171; }
+.lm-conn dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; margin: 0 0 10px; }
+.lm-conn dt { color: var(--fog); }
+.lm-conn dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.lm-conn .note { color: var(--fog); font-size: 12px; margin: 0 0 10px; }
+.lm-conn .row { display: flex; gap: 8px; }
+.lm-conn .row button { flex: 1; }
+.lm-conn .row .sec { background: transparent; color: var(--chalk); border: 1px solid var(--rule); border-radius: 10px; padding: 8px 12px; cursor: pointer; }
+
+/* Long menus on short (laptop) screens: scroll inside the menu instead of running off the top of the screen (2026-11-26.5).
+   Only menus, not every pop-up, and the items keep their height (a capped flex column would squash them). */
+.lm-pop.menu { max-height: calc(100vh - var(--bar-h) - 24px); max-height: calc(100dvh - var(--bar-h) - 24px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.lm-pop.menu > *, .lm-pop.menu .lm-more2 > * { flex-shrink: 0; }
+
+/* 2 Dec: camera tiles keep a 16:9 shape and the grid is centred, like Google Meet (sizes set by setGridCols). */
+#lm-grid.fit169 { grid-template-columns: repeat(var(--cols, 2), var(--tile-w)); grid-auto-rows: var(--tile-h); justify-content: center; align-content: center; }
+
+/* 2 Dec: background picker - spinner on the picture being applied. */
+.lm-bg-tile.busy { position: relative; }
+.lm-bg-tile.busy::after { content: ''; position: absolute; top: 8px; right: 8px; width: 16px; height: 16px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .35); border-top-color: #fff; animation: lm-bg-spin .8s linear infinite; pointer-events: none; }
+@keyframes lm-bg-spin { to { transform: rotate(360deg); } }
+
+/* 2 Dec: More is always on the bar; on wide screens it lists only what is not on the bar (Connection details).
+   Bar duplicates (.lm-more1) appear in it at 1720 px and below (the classroom bar has Record, My name and Data saver too, so it folds earlier than Virtual Meeting). */
+#lm-bar .lm-more { display: contents; }
+.lm-pop .lm-more1 { display: none; }
+.lm-pop.menu .lm-more1 > * { flex-shrink: 0; }
+@media (max-width: 1720px) { .lm-pop .lm-more1 { display: contents; } }

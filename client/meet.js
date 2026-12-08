@@ -1,4 +1,4 @@
-// AI Virtual Classroom browser client.
+// AI Virtual Classroom browser client (shares its media, effects and tools with Virtual Meeting; synced to its release 2026-12-08.1).
 // Media: WebRTC to the Cloudflare Realtime SFU (via the Worker's authenticated proxy).
 // Signalling, chat, whiteboard, slides, polls, Q&A, notes and captions: one WebSocket to the room's Durable Object.
 //
@@ -123,6 +123,322 @@ function icon(name) {
 }
 
 // ------------------------------------------------------------------ state
+// ---------------------------------------------------------------- AI noise filter (RNNoise)
+// Takes keyboards, fans, traffic, dogs and voices in the background out of what others hear. Runs on this device
+// in an AudioWorklet (@sapphi-red/web-noise-suppressor 0.4.2, MIT, copied to /client/vendor/rnnoise).
+// S.mic stays the raw microphone (mute, speaking ring, captions and recording use it); only the sent track is filtered.
+// If anything fails, or the audio engine is suspended, the raw microphone is sent, so nobody is silenced by it.
+// 3 Dec: speech gate (runs after the noise filter). Level per 128-sample block; the noise floor follows quiet moments fast
+// and rises only 3 dB a second, so steady noise is learned but speech is not. Opens only for sound above floor + 9 dB
+// (at least -58 dBFS) that lasts 16 ms (speech does, a key click does not); a 20 ms look-ahead keeps the start of each
+// word. Holds 350 ms after the last sound, then fades to -22 dB over 120 ms (never silence).
+const GATE_SRC = `class LmGate extends AudioWorkletProcessor {
+  constructor() { super(); this.floor = -70; this.hold = 0; this.run = 0; this.g = 1; this.on = true;
+    this.D = Math.round(0.02 * sampleRate); this.buf = new Float32Array(this.D); this.w = 0;
+    this.port.onmessage = (e) => { if (e.data && typeof e.data.on === 'boolean') this.on = e.data.on; }; }
+  process(inputs, outputs) {
+    const i = inputs[0] && inputs[0][0], o = outputs[0] && outputs[0][0];
+    if (!o) return true;
+    const n = o.length; let s = 0; if (i) for (let k = 0; k < n; k++) s += i[k] * i[k];
+    const db = 10 * Math.log10(s / n + 1e-12), dt = n / sampleRate;
+    this.floor = db < this.floor ? this.floor + (db - this.floor) * 0.2 : this.floor + Math.min(db - this.floor, 3 * dt);
+    const above = db > Math.max(this.floor + 9, -58);
+    this.run = above ? this.run + dt : 0;
+    if (this.run >= 0.016 || (above && this.hold > 0)) this.hold = 0.35; else this.hold -= dt;
+    const target = !this.on || this.hold > 0 ? 1 : 0.08;
+    const c = target > this.g ? 1 - Math.exp(-1 / (0.003 * sampleRate)) : 1 - Math.exp(-1 / (0.12 * sampleRate));
+    let g = this.g, w = this.w; const b = this.buf, D = this.D;
+    for (let k = 0; k < n; k++) { const v = i ? i[k] : 0; const d = b[w]; b[w] = v; w = w + 1 === D ? 0 : w + 1; g += (target - g) * c; o[k] = d * g; }
+    this.g = g; this.w = w;
+    return true;
+  }
+}
+registerProcessor('lm-gate', LmGate);`;
+const NS_BASE = C.pdfjs + 'rnnoise/'; // the plugin's client/vendor/rnnoise/
+const Denoise = {
+  ac: null, wasm: null, src: null, node: null, gate: null, dest: null, raw: null, status: 'starting', waitHooked: false,
+  // 3 Dec: what the Sound menu shows, so nobody has to guess whether the filter is really working.
+  // The Sound menu shows the status in the person's language (the English codes stay in the console).
+  statusText() {
+    const st = String(this.status || '');
+    if (st.indexOf('failed: ') === 0) return T('js_nsstatus_failed', st.slice(8));
+    const k = { 'on': 'on', 'on (without speech gate)': 'ongate', 'off': 'off', 'no microphone': 'nomic',
+      'not available in this browser': 'unsupported', 'waiting: click anywhere to start it': 'waiting', 'starting': 'starting' }[st];
+    return k ? T('js_nsstatus_' + k) : st;
+  },
+  say(s) { if (this.status !== s) { this.status = s; console.info('noise filter:', s); try { if (S.room) renderBar(); } catch (e) { /* not in a meeting yet */ } } },
+  // The browser keeps audio engines paused until the person clicks or types; start it on the next one.
+  waitForGesture() {
+    if (this.waitHooked) return;
+    this.waitHooked = true;
+    const go = () => { window.removeEventListener('pointerdown', go, true); window.removeEventListener('keydown', go, true); this.waitHooked = false;
+      if (this.ac) this.ac.resume().then(() => this.apply()).catch(() => {}); };
+    window.addEventListener('pointerdown', go, true); window.addEventListener('keydown', go, true);
+  },
+  async ensure() {
+    if (this.wasm) return true;
+    if (!window.AudioWorkletNode || !window.WebAssembly) return false;
+    const simd = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]));
+    const r = await fetch(NS_BASE + (simd ? 'rnnoise_simd.wasm' : 'rnnoise.wasm'));
+    if (!r.ok) throw new Error('rnnoise ' + r.status);
+    const wasm = await r.arrayBuffer();
+    const ac = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+    await ac.audioWorklet.addModule(NS_BASE + 'workletProcessor.js');
+    try { const u = URL.createObjectURL(new Blob([GATE_SRC], { type: 'text/javascript' })); await ac.audioWorklet.addModule(u); this.gateOk = true; } catch (e) { console.warn('speech gate', e); }
+    ac.onstatechange = () => { if (this.node || ac.state === 'running') this.apply(); };
+    this.ac = ac; this.wasm = wasm;
+    return true;
+  },
+  // The track to send for this microphone track.
+  async track(raw) {
+    this.raw = raw;
+    if (!raw || !S.noiseSuppression) { this.detach(); this.say(raw ? 'off' : 'no microphone'); return raw; }
+    try {
+      if (!(await this.ensure())) { this.say('not available in this browser'); return raw; }
+      if (this.ac.state !== 'running') await this.ac.resume().catch(() => {});
+      if (this.ac.state !== 'running') { this.say('waiting: click anywhere to start it'); this.waitForGesture(); }
+      this.detach();
+      this.src = this.ac.createMediaStreamSource(new MediaStream([raw]));
+      this.node = new AudioWorkletNode(this.ac, '@sapphi-red/web-noise-suppressor/rnnoise', { processorOptions: { maxChannels: 1, wasmBinary: this.wasm } });
+      this.dest = this.dest || this.ac.createMediaStreamDestination();
+      this.gate = this.gateOk ? new AudioWorkletNode(this.ac, 'lm-gate') : null;
+      if (this.gate) this.src.connect(this.node).connect(this.gate).connect(this.dest); else this.src.connect(this.node).connect(this.dest);
+      if (this.ac.state === 'running') { this.say(this.gate ? 'on' : 'on (without speech gate)'); return this.dest.stream.getAudioTracks()[0]; }
+      return raw;
+    } catch (e) { console.warn('noise filter', e); this.detach(); this.say('failed: ' + (e && e.message || e)); return raw; }
+  },
+  detach() {
+    try { if (this.src) this.src.disconnect(); } catch (e) { /* gone */ }
+    try { if (this.node) { this.node.port.postMessage('destroy'); this.node.disconnect(); } } catch (e) { /* gone */ }
+    try { if (this.gate) this.gate.disconnect(); } catch (e) { /* gone */ }
+    this.src = null; this.node = null; this.gate = null;
+  },
+  // Pick again what is sent (filter switched on or off, or the audio engine stopped or started).
+  async apply() {
+    if (!S.audioTx || !this.raw || this.raw.readyState === 'ended') return;
+    const t = await this.track(this.raw);
+    await S.audioTx.sender.replaceTrack(t).catch(() => {});
+  },
+};
+
+// ---------------------------------------------------------------- connection details (2026-11-26.3)
+// Round trip, jitter, loss, freezes, connection type and video server for this person, from the stats loop (every 4 s).
+// "Post to chat" sends a one-line summary so the host can see it. Also lowers the quality of the video this person
+// receives one step after 8 s of shaky connection (2%+ loss or freezes), and raises it again after 32 s of clean connection.
+const Net = {
+  last: null, cur: null, hist: [], el: null, bad: 0, good: 0, cap: null, told: false,
+  sample(st) {
+    const byId = new Map(); st.forEach((r) => byId.set(r.id, r));
+    let pair = null;
+    st.forEach((r) => { if (r.type === 'transport' && r.selectedCandidatePairId && byId.get(r.selectedCandidatePairId)) pair = byId.get(r.selectedCandidatePairId); });
+    if (!pair) st.forEach((r) => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && (!pair || (r.bytesReceived || 0) > (pair.bytesReceived || 0))) pair = r; });
+    const lc = pair ? byId.get(pair.localCandidateId) : null;
+    const c = {
+      t: Date.now(), rtt: pair && pair.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 1000) : null,
+      upCap: pair && pair.availableOutgoingBitrate ? pair.availableOutgoingBitrate : null,
+      type: lc ? lc.candidateType : null, proto: lc ? (lc.relayProtocol || lc.protocol) : null,
+      recv: 0, lost: 0, arecv: 0, alost: 0, jit: [], frz: 0, fps: [], upLoss: null, limit: null, upH: 0, upFps: 0,
+    };
+    st.forEach((r) => {
+      if (r.type === 'inbound-rtp' && r.kind === 'video') {
+        c.recv += r.packetsReceived || 0; c.lost += Math.max(0, r.packetsLost || 0); c.frz += r.freezeCount || 0;
+        if (r.jitter != null && r.packetsReceived) c.jit.push(r.jitter * 1000);
+        if (r.framesPerSecond) c.fps.push(r.framesPerSecond);
+      } else if (r.type === 'inbound-rtp' && r.kind === 'audio') {
+        c.arecv += r.packetsReceived || 0; c.alost += Math.max(0, r.packetsLost || 0);
+      } else if (r.type === 'remote-inbound-rtp' && r.kind === 'video' && r.fractionLost != null) {
+        c.upLoss = Math.max(c.upLoss || 0, r.fractionLost);
+      } else if (r.type === 'outbound-rtp' && r.kind === 'video') {
+        if ((r.frameHeight || 0) > c.upH) { c.upH = r.frameHeight; c.upFps = Math.round(r.framesPerSecond || 0); }
+        c.upFpsMax = Math.max(c.upFpsMax || 0, Math.round(r.framesPerSecond || 0));
+        if (r.qualityLimitationReason && r.qualityLimitationReason !== 'none') c.limit = r.qualityLimitationReason;
+      }
+    });
+    const p = this.last; this.last = c;
+    if (!p) return this.render();
+    const dRecv = c.recv - p.recv, dLost = Math.max(0, c.lost - p.lost);
+    const dA = c.arecv - p.arecv, dAL = Math.max(0, c.alost - p.alost);
+    const avg = (a) => a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : null;
+    const cur = {
+      t: c.t, rtt: c.rtt, type: c.type, proto: c.proto, upCap: c.upCap, upLoss: c.upLoss, limit: c.limit, upH: c.upH, upFps: c.upFps,
+      video: dRecv > 30,
+      loss: dRecv + dLost > 30 ? dLost / (dRecv + dLost) : null,
+      aloss: dA + dAL > 30 ? dAL / (dA + dAL) : null,
+      jit: avg(c.jit), fps: avg(c.fps), frz: Math.max(0, c.frz - p.frz), upFpsMax: c.upFpsMax || 0,
+      fxFps: Math.round(((Blur.drawn || 0) - (this.lastDrawn || 0)) / Math.max(1, (c.t - p.t) / 1000)),
+    };
+    this.lastDrawn = Blur.drawn || 0;
+    this.hist.push(cur); if (this.hist.length > 15) this.hist.shift();
+    this.cur = cur;
+    this.adapt(cur);
+    this.fxWatch(cur);
+    this.camWatch(cur);
+    this.render();
+  },
+  // Freezes over the last minute.
+  minute() {
+    const h = this.hist.filter((x) => Date.now() - x.t < 61000);
+    return { frz: h.reduce((a, x) => a + x.frz, 0) };
+  },
+  rating() {
+    const c = this.cur; if (!c) return null;
+    const m = this.minute(); const loss = Math.max(c.loss || 0, c.aloss || 0, c.upLoss || 0);
+    const netBad = loss >= 0.005 || (c.jit || 0) > 60; // freezes only count against this connection when it is losing packets
+    if (loss > 0.05 || (c.rtt || 0) > 400 || (netBad && m.frz >= 3)) return 'poor';
+    if (loss > 0.015 || (c.rtt || 0) > 250 || (c.jit || 0) > 40 || (netBad && m.frz >= 1)) return 'fair';
+    return 'good';
+  },
+  adapt(c) {
+    if (S.dataSaver || !c.video) { this.bad = 0; return; }
+    // Freezes with no loss and normal jitter come from the sender's camera or computer, not this connection.
+    const netFrz = c.frz > 0 && ((c.loss || 0) >= 0.005 || (c.jit || 0) > 60);
+    const shaky = (c.loss || 0) >= 0.02 || netFrz || ((c.rtt || 0) > 350 && (c.loss || 0) >= 0.01);
+    if (shaky) { this.bad++; this.good = 0; } else { this.good++; this.bad = 0; }
+    let next = this.cap;
+    if (this.bad >= 2 && this.cap !== 'q') { next = this.cap === 'h' ? 'q' : 'h'; this.bad = 0; }
+    else if (this.good >= 8 && this.cap) { next = this.cap === 'q' ? 'h' : null; this.good = 0; }
+    if (next === this.cap) return;
+    const rank = (x) => (x === 'q' ? 0 : x === 'h' ? 1 : 2);
+    const lower = rank(next) < rank(this.cap);
+    this.cap = next;
+    if (lower && !this.told) { this.told = true; toast(T('js_netlowered'), 7000); }
+    Promise.resolve(reconcile()).catch(() => {});
+  },
+  // Is the browser drawing without the graphics card (Chrome's graphics acceleration off, or a blocked driver)?
+  // Camera effects then run about 20x slower: measured 1 fps sent with Blur on such a PC (26 Nov).
+  softwareGl() {
+    if (this._soft != null) return this._soft;
+    try {
+      const gl = document.createElement('canvas').getContext('webgl', { failIfMajorPerformanceCaveat: true });
+      if (!gl) { this._soft = !!document.createElement('canvas').getContext('webgl'); return this._soft; }
+      const e = gl.getExtension('WEBGL_debug_renderer_info');
+      const r = e ? String(gl.getParameter(e.UNMASKED_RENDERER_WEBGL)) : '';
+      this._soft = /swiftshader|llvmpipe|softpipe|software|basic render/i.test(r);
+      this._gpu = r.replace(/^ANGLE \(/, '').replace(/\)$/, '').replace(/ \(0x[0-9a-f]+\)/gi, '').replace(/ Direct3D.*$/, '').slice(0, 70);
+      const lose = gl.getExtension('WEBGL_lose_context'); if (lose) lose.loseContext();
+    } catch (e) { this._soft = false; }
+    return this._soft;
+  },
+  // Webcams that deliver only ~10 fps at 720p (Manila, 26 Nov: "sending 720p 10 fps" with nothing holding it back):
+  // ask once for 360p at 30 fps instead, which most laptop cameras can do. Not while effects are on.
+  camWatch(c) {
+    const raw = S.camRaw;
+    const fxOn = !!(S.look || S.smooth || (S.bg && S.bg !== 'none'));
+    if (!raw || raw.readyState !== 'live' || raw.__fpsRescue || fxOn || !c.upFpsMax || c.limit || !raw.applyConstraints) { this.slowCam = 0; return; }
+    const st = raw.getSettings ? raw.getSettings() : {};
+    this.slowCam = c.upFpsMax < 15 && (st.height || 0) >= 600 ? (this.slowCam || 0) + 1 : 0;
+    if (this.slowCam < 3) return;
+    raw.__fpsRescue = true;
+    raw.applyConstraints({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30 } }).catch(() => {});
+  },
+  // Effects on, but the video sent is below 8 fps for 12 s: turn them off and say why, so the meeting stays watchable.
+  // Frames the camera itself delivers per second (Chrome's track stats), or null where the browser can't tell.
+  camFps(t) {
+    let n = null;
+    try { const tr = S.camRaw; if (tr && tr.stats && tr.stats.totalFrames != null) n = tr.stats.totalFrames; } catch (e) { /* not supported */ }
+    const p = this._camN;
+    this._camN = n == null ? null : { n, t };
+    return p && n != null && n >= p.n && t > p.t ? Math.round((n - p.n) * 1000 / (t - p.t)) : null;
+  },
+  // 30 Nov: this used to switch every effect off (and save Background = None for next time) whenever the video sent
+  // fell under 8 fps for 12 s, whatever the cause. A slow upload, or a webcam that gives few frames in dim light, also
+  // does that, so Blur and pictures "stopped working" for people whose computers ran them fine. Now it acts only when
+  // the effects are the cause (not held back by the connection, the camera itself delivers enough frames, and Blur
+  // draws few), first drops Studio look and Smooth skin and keeps the background, and never saves the change.
+  fxWatch(c) {
+    const fxOn = !FxSafe.off && !!(S.look || S.smooth || (S.bg && S.bg !== 'none'));
+    const camFps = this.camFps(c.t);
+    if (!fxOn || !c.upFpsMax || Date.now() - (S.fxBuiltAt || 0) < 15000) { this.slowFx = 0; return; }
+    const bgOn = !!(S.bg && S.bg !== 'none' && Blur.video);
+    const effectsSlow = c.upFpsMax < 8 && c.limit !== 'bandwidth' && (camFps == null || camFps >= 14) && (!bgOn || c.fxFps < 10);
+    this.slowFx = effectsSlow ? (this.slowFx || 0) + 1 : 0;
+    if (this.slowFx < 3) return;
+    this.slowFx = 0;
+    const fps = c.upFpsMax;
+    if (bgOn && (S.look || S.smooth)) {
+      try { if (S.look) setLook(false); if (S.smooth) setSmooth(false); } catch (e) { /* already off */ }
+      toast(T('js_fxlooksoff', fps), 10000);
+      return;
+    }
+    if (S.bg && S.bg !== 'none') {
+      try { if (S.look) setLook(false); if (S.smooth) setSmooth(false); } catch (e) { /* already off */ }
+      FxSafe.ask(T('js_fxslowask', fps));
+      return;
+    }
+    try { if (S.look) setLook(false); if (S.smooth) setSmooth(false); } catch (e) { /* effects already off */ }
+    toast(this.softwareGl()
+      ? T('js_fxoffsoftware', fps)
+      : T('js_fxoffslow', fps), 14000);
+  },
+  // Blur's own numbers: frames drawn per second, average time per frame, detail level (1 = best of 4), GPU or CPU model.
+  blurText() {
+    if (!S.bg || S.bg === 'none' || !this.cur) return '';
+    return this.cur.fxFps + ' fps drawn' + (Blur.ms != null ? ', ' + Math.round(Blur.ms) + ' ms per frame, level ' + ((Blur.lvl || 0) + 1) + ' of ' + (Blur.levels || 4) + (Blur.cpuNow ? ', CPU model' : '') : '');
+  },
+  server() {
+    const sid = String(S.sid || ''); const i = sid.indexOf('--');
+    return i > 0 ? T('js_netserverlms', sid.slice(0, i)) : sid ? T('js_netservercf') : '–';
+  },
+  conn() {
+    const c = this.cur || this.last; if (!c || !c.type) return '–';
+    const pr = (c.proto || '').toUpperCase();
+    return (c.type === 'relay' ? T('js_netrelay') : T('js_netdirect')) + (pr ? ' (' + pr + ')' : '');
+  },
+  pct(x) { return x == null ? '–' : (x * 100).toFixed(x < 0.1 ? 1 : 0) + '%'; },
+  rows() {
+    const c = this.cur, m = this.minute();
+    const held = { bandwidth: T('js_netbyconnection'), cpu: T('js_netbycomputer') };
+    const sent = c.upH ? c.upH + 'p, ' + c.upFps + ' fps' + (c.limit ? ' (' + T('js_netheldback', held[c.limit] || c.limit) + ')' : '') : T('js_netcameraoff');
+    return [
+      [T('js_netrtt'), c.rtt != null ? c.rtt + ' ms' : '–'],
+      [T('js_netjitter'), c.jit != null ? c.jit + ' ms' : '–'],
+      [T('js_netlossvideo'), c.video ? this.pct(c.loss) : T('js_netnovideo')],
+      [T('js_netlosssound'), this.pct(c.aloss)],
+      [T('js_netlossup'), this.pct(c.upLoss)],
+      [T('js_netfreezes'), String(m.frz)],
+      [T('js_netvideoin'), c.fps != null ? c.fps + ' fps' : '–'],
+      [T('js_netvideoout'), sent],
+      [T('js_netupload'), c.upCap ? (c.upCap / 1e6).toFixed(1) + ' Mbps' : '–'],
+      [T('js_netconnection'), this.conn()],
+      [T('js_netserver'), this.server()],
+      [T('js_netgraphics'), this.softwareGl() ? T('js_netsoftwaregl') : (this._gpu || T('js_netgraphicscard'))],
+      [T('js_netblur'), this.blurText() || T('js_off')],
+    ];
+  },
+  summary() {
+    const r = this.rating(); if (!r) return '';
+    const c = this.cur, m = this.minute(), ua = navigator.userAgent;
+    const br = /Edg\//.test(ua) ? 'Edge' : /Chrome\//.test(ua) ? 'Chrome' : /Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) ? 'Safari' : 'browser';
+    const os = /Windows/.test(ua) ? 'Windows' : /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux' : '';
+    return '📶 Connection check: ' + r.toUpperCase() + ' · round trip ' + (c.rtt != null ? c.rtt + ' ms' : '–') + ' · jitter ' + (c.jit != null ? c.jit + ' ms' : '–')
+      + ' · loss in ' + this.pct(c.loss) + ' video, ' + this.pct(c.aloss) + ' sound · loss out ' + this.pct(c.upLoss) + ' · sending ' + (c.upH ? c.upH + 'p ' + c.upFps + ' fps' + (c.limit ? ' (held back by ' + ({ bandwidth: 'connection', cpu: 'computer' }[c.limit] || c.limit) + ')' : '') : 'no video') + (S.bg && S.bg !== 'none' ? ' · effect: ' + (S.bg === 'blur' ? 'blur' : 'background picture') : '') + ' · ' + m.frz + ' freezes in last min · '
+      + this.conn() + ' · ' + this.server() + (this.cap ? ' · quality lowered to ' + (this.cap === 'q' ? 'low' : 'medium') : '') + ' · ' + br + (os ? ' on ' + os : '') + (this.softwareGl() ? ', graphics: software only' : (this._gpu ? ', ' + this._gpu : '')) + (S.camRaw && S.camRaw.__fpsRescue ? ' · camera set to 360p for smoother video' : '') + (this.blurText() ? ' · blur: ' + this.blurText() : '');
+  },
+  open() {
+    if (this.el) return this.close();
+    this.el = h('div', { class: 'lm-conn', role: 'dialog', 'aria-label': T('js_connectiondetails') });
+    document.body.append(this.el); this.render();
+  },
+  close() { if (this.el) this.el.remove(); this.el = null; },
+  render() {
+    if (!this.el) return;
+    const r = this.rating(), LBL = { good: T('js_netgood'), fair: T('js_netfair'), poor: T('js_netpoor') };
+    const head = h('div', { class: 'hd' }, h('b', {}, T('js_connectiondetails')), h('button', { class: 'x', title: T('js_close'), 'aria-label': T('js_close'), onclick: () => this.close() }, '×'));
+    if (!r) return this.el.replaceChildren(head, h('p', { class: 'note' }, T('js_netmeasuring')));
+    this.el.replaceChildren(head,
+      h('span', { class: 'q ' + r }, LBL[r]),
+      h('dl', {}, ...this.rows().flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])),
+      this.cap ? h('p', { class: 'note' }, this.cap === 'q' ? T('js_netcaplow') : T('js_netcapmedium')) : '',
+      h('p', { class: 'note' }, T('js_netupdates')),
+      h('div', { class: 'row' },
+        h('button', { class: 'lm-primary', onclick: () => { const s = this.summary(); if (s) { send({ t: 'chat', text: s }); toast(T('js_postedtochat')); } } }, T('js_posttochat')),
+        h('button', { class: 'sec', onclick: () => { const s = this.summary(); if (s && navigator.clipboard) navigator.clipboard.writeText(s).then(() => toast(T('js_copied'))).catch(() => {}); } }, T('js_copy'))));
+  },
+};
+
+// Smooth skin and Studio look are hidden: on many computers they made video lag badly (2026-11-26.2).
+const HIDE_LOOKS = false; // shown again for testing at Jamie's request (26 Nov); both still start off for everyone
+
 const S = {
   ws: null, cid: null, joined: false, left: false, ended: false, welcomed: false,
   participants: new Map(), // cid -> p
@@ -132,11 +448,11 @@ const S = {
   pc: null, sid: null, iceServers: null,
   mic: null, cam: null, camRaw: null, screen: null, // local tracks
   audioTx: null, videoTx: null, screenTx: null, // transceivers
-  micOn: lsGet('mic') !== '0', camOn: lsGet('cam') === '1', blur: lsGet('blur') === '1', bg: lsGet('bg') || (lsGet('blur') === '1' ? 'blur' : 'none'), smooth: lsGet('smooth') === '1', look: lsGet('look') === '1',
+  micOn: lsGet('mic') !== '0', camOn: lsGet('cam') === '1', blur: lsGet('blur') === '1', bg: lsGet('bg') || (lsGet('blur') === '1' ? 'blur' : 'none'), smooth: false, look: false,
   blurAmt: Math.max(0, Math.min(1, parseFloat(lsGet('blurAmt') || '0.9'))),
   lookBright: Math.max(0, Math.min(1, parseFloat(lsGet('lookBright') || '0.5'))),
   lookZoom: Math.max(0, Math.min(1, parseFloat(lsGet('lookZoom2') || '0'))),
-  noiseSuppression: lsGet('ns') !== '0', dataSaver: lsGet('ds') === '1',
+  noiseSuppression: lsGet('ns') !== '0', dataSaver: lsGet('ds2') === '1', micId: lsGet('micId') || '', camId: lsGet('camId') || '', spkId: lsGet('spkId') || '', devs: { mic: [], cam: [], spk: [] },
   view: 'auto', hand: false, handCount: 0, tab: 'chat',
   pulls: new Map(), // key -> {sid,name,cid,kind,mid,track,tr,rid}
   speaking: new Map(), lastSpoke: new Map(),
@@ -230,6 +546,9 @@ async function onMessage(m) {
       if (lsGet('dname')) send({ t: 'rename', name: lsGet('dname') });
       if (!S.welcomed) {
         S.welcomed = true;
+        // 3 Dec: like Google Meet, join muted when 5 or more others are already here (hosts and co-hosts excepted).
+        const here = m.participants.filter((p) => p.cid !== m.self.cid && (!p.room || !m.room || p.room === m.room.key)).length;
+        if (S.micOn && here >= 5 && !ME.mod) { S.micOn = false; toast(T('js_joinedmuted', here), 8000); }
         renderAll();
         try {
           await startMedia();
@@ -281,7 +600,9 @@ async function onMessage(m) {
       return renderSide(), renderBar();
     case 'hand': {
       const p = S.participants.get(m.cid);
+      const wasUp = !!(p && p.hand);
       if (p) p.hand = m.up;
+      if (m.up && !wasUp && p && m.cid !== S.cid) handSound();
       if (m.cid === S.cid) S.hand = m.up;
       if (m.up && isMod() && p && m.cid !== S.cid) toast('✋ ' + T('js_raisedtheirhand', p.name));
       return renderAll();
@@ -303,7 +624,7 @@ async function onMessage(m) {
       return renderTop();
     case 'lobby':
       S.lobby = m.list;
-      if (m.list.length && isMod()) toast('🚪 ' + T('js_waitingtojoin', m.list.length));
+      Knock.update();
       return renderSide(), renderBar();
     case 'stage':
       S.room.stage = m.mode;
@@ -444,6 +765,25 @@ function mungeOpus(sdp) {
   });
 }
 
+// Screen-share sound (music, video soundtracks) goes out in stereo at a higher rate than speech, with no silence
+// suppression. Applied to the screen-sound m-section only (by mid), in every description we set.
+const MUSIC_BITRATE = 128000;
+function mungeMusic(sdp) {
+  if (!S.musicMids || !S.musicMids.size) return sdp;
+  const parts = sdp.split(/(?=\r?\nm=)/);
+  return parts.map((sec) => {
+    const mid = (sec.match(/\r?\na=mid:([^\r\n]+)/) || [])[1];
+    if (!mid || !S.musicMids.has(mid)) return sec;
+    const m = sec.match(/a=rtpmap:(\d+) opus\/48000/i);
+    if (!m) return sec;
+    return sec.replace(new RegExp(`a=fmtp:${m[1]} ([^\\r\\n]*)`), (line, params) => {
+      const kv = Object.fromEntries(params.split(';').filter(Boolean).map((x) => x.trim().split('=')));
+      Object.assign(kv, { usedtx: '0', stereo: '1', 'sprop-stereo': '1', useinbandfec: '1', maxaveragebitrate: String(MUSIC_BITRATE) });
+      return `a=fmtp:${m[1]} ` + Object.entries(kv).map(([k, v]) => `${k}=${v}`).join(';');
+    });
+  }).join('');
+}
+
 async function initPc() {
   try {
     const r = await fetch(W + '/ice', { headers: { Authorization: 'Bearer ' + C.token } });
@@ -468,19 +808,21 @@ function publish(entries) {
   return serial(async () => {
     const trs = entries.map((e) => S.pc.addTransceiver(e.track, { direction: 'sendonly', sendEncodings: e.enc }));
     await S.pc.setLocalDescription(await S.pc.createOffer());
+    entries.forEach((e, i) => { if (e.music && trs[i].mid) (S.musicMids || (S.musicMids = new Set())).add(trs[i].mid); });
     const res = await api(`/sessions/${S.sid}/tracks/new`, 'POST', {
       sessionDescription: { type: 'offer', sdp: S.pc.localDescription.sdp },
       tracks: trs.map((t, i) => ({ location: 'local', mid: t.mid, trackName: entries[i].name })),
     });
-    await S.pc.setRemoteDescription({ type: 'answer', sdp: mungeOpus(res.sessionDescription.sdp) });
+    await S.pc.setRemoteDescription({ type: 'answer', sdp: mungeMusic(mungeOpus(res.sessionDescription.sdp)) });
     return trs;
   });
 }
 
 async function renegotiateIfNeeded(res) {
   if (res.requiresImmediateRenegotiation) {
-    await S.pc.setRemoteDescription(res.sessionDescription);
-    await S.pc.setLocalDescription(await S.pc.createAnswer());
+    await S.pc.setRemoteDescription({ type: res.sessionDescription.type, sdp: mungeMusic(res.sessionDescription.sdp) });
+    const answer = await S.pc.createAnswer();
+    await S.pc.setLocalDescription({ type: 'answer', sdp: mungeMusic(answer.sdp) });
     await api(`/sessions/${S.sid}/renegotiate`, 'PUT', { sessionDescription: { type: 'answer', sdp: S.pc.localDescription.sdp } });
   }
 }
@@ -494,6 +836,8 @@ function pull(items) {
         ...(i.rid ? { simulcast: { preferredRid: i.rid, priorityOrdering: 'asciibetical' } } : {}),
       })),
     });
+    // Screen sound is received in stereo: mark its sections before the descriptions are set.
+    for (const t of res.tracks || []) if (t.trackName === 'sa' && t.mid && !t.errorCode) (S.musicMids || (S.musicMids = new Set())).add(t.mid);
     await renegotiateIfNeeded(res);
     return items.map((i) => {
       const t = (res.tracks || []).find((x) => x.trackName === i.name && x.sessionId === i.sid);
@@ -517,7 +861,7 @@ function closeTransceivers(trs) {
       sessionDescription: { type: 'offer', sdp: S.pc.localDescription.sdp },
       force: false,
     });
-    if (res.sessionDescription) await S.pc.setRemoteDescription(res.sessionDescription);
+    if (res.sessionDescription) await S.pc.setRemoteDescription({ type: res.sessionDescription.type, sdp: mungeMusic(res.sessionDescription.sdp) });
   });
 }
 
@@ -542,9 +886,9 @@ function camAllowed() {
 
 async function getMic() {
   try {
-    const s = await navigator.mediaDevices.getUserMedia({
+    const s = await navigator.mediaDevices.getUserMedia(withDev({
       audio: { echoCancellation: true, noiseSuppression: S.noiseSuppression, autoGainControl: true, channelCount: 1 },
-    });
+    }));
     return s.getAudioTracks()[0];
   } catch (e) {
     toast((T('js_microphonenotavailable') + ' ') + e.message);
@@ -555,11 +899,11 @@ async function getMic() {
 async function getCam() {
   try {
     // Trainers capture Full HD 1080p, students HD 720p, both at 30 fps.
-    const s = await navigator.mediaDevices.getUserMedia({
+    const s = await navigator.mediaDevices.getUserMedia(withDev({
       video: ME.mod
         ? { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } }
         : { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } },
-    });
+    }));
     const t = s.getVideoTracks()[0];
     t.contentHint = 'motion';
     return t;
@@ -568,6 +912,119 @@ async function getCam() {
     return null;
   }
 }
+
+// ---------------------------------------------------------------- choosing mic, camera and speaker
+// Applies the chosen devices (remembered on this computer). 'ideal' falls back to the default if one is unplugged.
+function withDev(c) {
+  if (c.audio && typeof c.audio === 'object' && S.micId) c.audio.deviceId = { ideal: S.micId };
+  if (c.video && typeof c.video === 'object' && S.camId) c.video.deviceId = { ideal: S.camId };
+  return c;
+}
+async function loadDevices() {
+  try {
+    const ds = await navigator.mediaDevices.enumerateDevices();
+    const pick = (k) => ds.filter((d) => d.kind === k && d.deviceId && d.deviceId !== 'communications');
+    S.devs = { mic: pick('audioinput'), cam: pick('videoinput'), spk: pick('audiooutput') };
+  } catch (e) { /* not supported */ }
+  // Don't redraw while a menu is open (it would close under the pointer).
+  if (S.room && !document.querySelector('.lm-pop-wrap.open')) renderBar();
+}
+try { navigator.mediaDevices.addEventListener('devicechange', () => loadDevices()); } catch (e) { /* not supported */ }
+function curDev(kind) {
+  const set = (t) => { try { return t && t.getSettings().deviceId; } catch (e) { return ''; } };
+  if (kind === 'mic') return set(S.mic) || S.micId;
+  if (kind === 'cam') return set(S.camRaw) || S.camId;
+  return S.spkId || 'default';
+}
+function devMenu(kind) {
+  const head = { mic: T('js_devmic'), cam: T('js_devcam'), spk: T('js_devspk') }[kind];
+  const list = (S.devs && S.devs[kind]) || [];
+  if (kind === 'spk' && (!list.length || !('setSinkId' in HTMLMediaElement.prototype))) return [];
+  const cur = curDev(kind);
+  const rows = list.map((d, i) => h('button', {
+    class: 'lm-menu-item lm-dev' + (d.deviceId === cur ? ' sel' : ''),
+    onclick: () => { closePops(); pickDev(kind, d.deviceId); },
+  }, h('span', { class: 'lm-dev-dot' }), h('span', { class: 'lm-dev-name' }, d.label || head + ' ' + (i + 1))));
+  if (!rows.length) rows.push(h('div', { class: 'lm-menu-note' }, T('js_devnone', head.toLowerCase())));
+  return [h('div', { class: 'lm-menu-head' }, head), ...rows];
+}
+async function pickDev(kind, id) {
+  if (kind === 'spk') {
+    S.spkId = id;
+    lsSet('spkId', id);
+    for (const el of [...audioEls.values(), ...screenAudioEls.values()]) if (el.setSinkId) el.setSinkId(id).catch(() => {});
+  } else if (kind === 'mic') await useMic(id);
+  else await useCam(id);
+  renderBar();
+}
+async function useMic(id) {
+  const prev = S.micId;
+  S.micId = id || '';
+  lsSet('micId', S.micId);
+  const old = S.mic;
+  if (old) old.stop();
+  let t = await getMic();
+  if (!t && prev !== S.micId) { S.micId = prev; lsSet('micId', prev); t = await getMic(); }
+  if (!t) return;
+  t.enabled = S.micOn;
+  S.mic = t;
+  if (S.audioTx) await S.audioTx.sender.replaceTrack(await Denoise.track(t)).catch(() => {});
+  watchSpeaking(t, S.cid);
+  try { if (Phraser.active) { Phraser.stop(); Phraser.start(); } } catch (e) { /* captions not running */ }
+  loadDevices();
+}
+async function useCam(id) {
+  const prev = S.camId;
+  S.camId = id || '';
+  lsSet('camId', S.camId);
+  if (!S.camOn) return;
+  // Phones can only open one camera at a time: close the old one first.
+  try { Blur.stop(); Smooth.stop(); Look.stop(); } catch (e) { /* effects not loaded */ }
+  if (S.cam && S.cam !== S.camRaw) S.cam.stop();
+  if (S.camRaw) S.camRaw.stop();
+  S.cam = null;
+  let raw = await getCam();
+  if (!raw && prev !== S.camId) { S.camId = prev; lsSet('camId', prev); raw = await getCam(); }
+  S.camRaw = raw;
+  S.cam = raw ? await buildCam(raw) : null;
+  if (S.videoTx) await S.videoTx.sender.replaceTrack(S.cam).catch(() => {});
+  renderTiles();
+  loadDevices();
+}
+
+// ---------------------------------------------------------------- coming back to the meeting tab
+// Some browsers pause videos (or a phone stops the camera) while the tab is in the background.
+// When the tab is visible again, restart anything that stopped, and pull again any video that stays black.
+function resumeVideos() {
+  document.querySelectorAll('video, audio').forEach((v) => { if (v.srcObject && v.paused) v.play().catch(() => {}); });
+  const dead = [];
+  for (const [k, rec] of S.pulls) if (rec.track && rec.track.readyState === 'ended') { S.pulls.delete(k); dead.push(rec.tr); }
+  if (dead.length) Promise.resolve(closeTransceivers(dead.filter(Boolean))).catch(() => {}).then(() => reconcile());
+  if (S.camOn && S.camRaw && S.camRaw.readyState === 'ended') useCam(S.camId);
+  if (S.mic && S.mic.readyState === 'ended') useMic(S.micId);
+  renderTiles();
+  clearTimeout(S.blackCheck);
+  S.blackCheck = setTimeout(() => {
+    if (document.hidden || !S.pulls) return;
+    const stuck = [];
+    for (const [k, rec] of S.pulls) {
+      if (rec.kind !== 'video' || !rec.track) continue;
+      const t = [...tileEls.values()].find((x) => x.track === rec.track);
+      if (t && t.el.isConnected && !t.el.classList.contains('novideo') && t.video.videoWidth === 0) { S.pulls.delete(k); stuck.push(rec.tr); }
+    }
+    if (stuck.length) Promise.resolve(closeTransceivers(stuck.filter(Boolean))).catch(() => {}).then(() => reconcile());
+  }, 5000);
+}
+window.addEventListener('pageshow', () => { if (S.room) resumeVideos(); });
+window.addEventListener('focus', () => {
+  if (!S.room) return;
+  document.querySelectorAll('video').forEach((v) => { if (v.srcObject && v.paused) v.play().catch(() => {}); });
+});
+// Safety net while the meeting is on screen: a paused video is started again.
+setInterval(() => {
+  if (document.hidden) return;
+  document.querySelectorAll('.lm-tile video').forEach((v) => { if (v.srcObject && v.paused) v.play().catch(() => {}); });
+}, 3000);
 
 // Trainers send 1080p Full HD + 720p HD + 360p. Students send 720p HD + 360p + 180p.
 // The smaller layers are only used for thumbnails, or for 720p when a window is too small to show 1080p.
@@ -613,8 +1070,10 @@ async function reconnectMedia() {
   S.pc = null;
   chain = Promise.resolve();
   try { old.close(); } catch (e) { /* closed */ }
-  if (S.screen) { S.screen.getTracks().forEach((t) => t.stop()); S.screen = null; }
-  S.audioTx = S.videoTx = S.screenTx = null;
+  if (S.screen) { S.screen.stop(); S.screen = null; }
+  if (S.screenAudio) { S.screenAudio.stop(); S.screenAudio = null; }
+  S.audioTx = S.videoTx = S.screenTx = S.screenAudioTx = null;
+  S.musicMids = null;
   S.sid = null;
   S.pulls.clear();
   // Wait, but go straight away when the browser says the network is back.
@@ -639,7 +1098,7 @@ async function startMedia() {
   const entries = [];
   if (S.mic) {
     S.mic.enabled = S.micOn;
-    entries.push({ track: S.mic, name: 'a' });
+    entries.push({ track: await Denoise.track(S.mic), name: 'a' });
   }
   if (S.camOn && camAllowed()) {
     await ensureCamTrack();
@@ -656,6 +1115,7 @@ async function startMedia() {
     if (S.videoTx) tuneSender(S.videoTx.sender, 'maintain-framerate');
   }
   watchSpeaking(S.mic, S.cid);
+  loadDevices();
   announceTracks();
   setStatus('');
   reconcile();
@@ -675,7 +1135,7 @@ function announceTracks() {
   if (!S.sid) return;
   send({
     t: 'tracks', sid: S.sid,
-    tr: { a: S.audioTx ? 'a' : null, v: S.videoTx ? 'v' : null, s: S.screenTx ? 's' : null, sim: C.simulcast !== false },
+    tr: { a: S.audioTx ? 'a' : null, v: S.videoTx ? 'v' : null, s: S.screenTx ? (S.screenAudioTx ? 'sa' : 's') : null, sim: C.simulcast !== false },
     mu: { a: !S.micOn || !S.mic, v: !S.camOn || !S.cam },
   });
 }
@@ -694,16 +1154,72 @@ async function ensureCamTrack() {
   if (S.cam && S.cam.readyState === 'live') return;
   S.camRaw = await getCam();
   S.cam = S.camRaw ? await buildCam(S.camRaw) : null;
+  S.fxBuiltAt = Date.now();
 }
 
+// Camera effects work on every pixel of every frame. Hosts capture 1080p, which made Blur and Studio look run at about
+// 6 fps on an ordinary office PC (measured 26 Nov). While any effect is on, capture 720p instead (less than half the work,
+// and the sent video is no sharper at 1080p after the effect); back to the normal size when all effects are off.
+async function fitCamForEffects(raw) {
+  if (!raw || raw.readyState !== 'live' || !raw.applyConstraints) return;
+  const fx = !FxSafe.off && !!(S.look || S.smooth || (S.bg && S.bg !== 'none'));
+  if (fx && !fitCamForEffects.warned && Net.softwareGl()) { fitCamForEffects.warned = true; toast(T('js_fxsoftwarewarn'), 14000); }
+  const st = raw.getSettings ? raw.getSettings() : {};
+  try {
+    // Only on built-in (Intel) or software graphics: strong graphics cards keep full 1080p, so Blur keeps its full precision.
+    const weakGpu = Net.softwareGl() || /intel/i.test(Net._gpu || '');
+    if (fx && weakGpu && (st.height || 0) > 720) {
+      raw.__fxSmall = true;
+      await raw.applyConstraints({ width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } });
+    } else if (!fx && raw.__fxSmall) {
+      raw.__fxSmall = false;
+      await raw.applyConstraints({ width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } });
+    }
+  } catch (e) { /* keep the current size */ }
+}
+
+// applyConstraints replaces every constraint, so changing one setting (hardware blur) must repeat the size and frame
+// rate, or the camera falls back to its default (often 640x480). 30 Nov.
+function camSize(raw, extra) {
+  const st = raw && raw.getSettings ? raw.getSettings() : {};
+  return { width: { ideal: st.width || 1280 }, height: { ideal: st.height || 720 }, frameRate: { ideal: 30, max: 30 }, ...extra };
+}
 // Camera effects chain: raw camera -> smooth skin (GPU) -> background blur -> sent and shown.
+// Does this camera blur the background in hardware (Windows Studio Effects and the like)?
+function nativeBlurOk(raw) {
+  try { const c = raw && raw.getCapabilities ? raw.getCapabilities() : {}; return !!(c.backgroundBlur && c.backgroundBlur.includes(true)); } catch (e) { return false; }
+}
 async function buildCam(raw) {
+  Blur.failed = false;
+  await fitCamForEffects(raw);
+  // 30 Nov: hardware blur that we switched on stayed on the camera after Blur was turned off (or a picture chosen).
+  if (raw && raw.__nativeBlur && S.bg !== 'blur') {
+    raw.__nativeBlur = false;
+    try { await raw.applyConstraints(camSize(raw, { backgroundBlur: false })); } catch (e) { /* the camera keeps its own setting */ }
+  }
   let t = raw;
-  if (FxSafe.off) return t; // effects stopped for this class after repeated graphics failures
+  if (FxSafe.off) return fxPrivacy(t, true); // effects stopped for this class after repeated graphics failures
+  // Blur or a background together with Studio look and/or Smooth skin: one merged graphics pass inside Blur (26 Nov),
+  // about half the work of three chained stages. Not with the zoom slider (the cut-out model would see a different
+  // framing) or when the camera blurs in hardware; any failure falls through to the chain below.
+  if (S.bg && S.bg !== 'none' && (S.look || S.smooth) && !(S.bg === 'blur' && nativeBlurOk(raw))) {
+    const merged = await Blur.wrap(raw, S.bg, { look: !!S.look, smooth: !!S.smooth });
+    if (merged && merged !== raw && !Blur.failed) return merged;
+    Blur.failed = false;
+  }
   if (S.look) t = await Look.wrap(t);
   if (S.smooth) t = Smooth.wrap(t);
   if (S.bg && S.bg !== 'none') t = await Blur.wrap(t, S.bg);
-  return t;
+  return fxPrivacy(t, Blur.failed);
+}
+// 3 Dec (privacy, Jamie): a background effect was wanted but could not run. In a meeting nothing is sent: video pauses and
+// the person is asked. On the join screen (local preview only) the plain camera is shown with a notice.
+function fxPrivacy(t, failed) {
+  if (!failed || !S.bg || S.bg === 'none' || (t && t.__nativeBlur && S.bg === 'blur')) return t;
+  if (S.onFx) { toast(T('js_backgroundeffectsarenot')); return t; }
+  if (t && t !== S.camRaw) { try { t.stop(); } catch (e) { /* ignore */ } }
+  FxSafe.ask();
+  return null;
 }
 // ------------------------------------------------------------------ background-proof frame clock
 // Browsers pause animation frames and video-frame callbacks (and slow timers to once a second) when the tab is
@@ -722,22 +1238,29 @@ const Tick = {
     this.sync();
     return () => { this.subs.delete(fn); this.sync(); };
   },
-  // Only tick while the page is hidden and someone needs it (visible pages use the normal frame callbacks).
-  sync() { if (this.worker) this.worker.postMessage(document.hidden && this.subs.size ? 33 : 0); },
+  // Tick whenever effects are running: it takes over when frame callbacks stall (background tab, or a window the browser isn't painting).
+  sync() { if (this.worker) this.worker.postMessage(this.subs.size ? 33 : 0); },
 };
 document.addEventListener('visibilitychange', () => Tick.sync());
 // Run fn for every new camera frame: the video's own frame callback when visible, the worker clock when hidden.
 function frameLoop(video, fn, alive) {
   let last = -1;
   let lastAt = 0;
+  let lastCb = 0;
   const step = (fromTick) => {
     if (!alive()) return off();
-    if (document.hidden !== !!fromTick) return; // the other path is driving
-    // Visible: draw each new camera frame once. Background: draw on the worker clock (about 30 a second), since
-    // some browsers stop updating the video's clock in a background tab.
-    if (fromTick ? performance.now() - lastAt < 30 : video.currentTime === last) return;
+    const now = performance.now();
+    if (fromTick) {
+      // The worker clock draws only when the camera-frame callbacks have stalled. Chrome holds them to about
+      // 1 a second when the window isn't being painted (covered by another window), even though the page
+      // still counts as visible, which sent effects video at 1 fps (measured 23 Nov).
+      if (now - lastCb < 100 || now - lastAt < 30) return;
+    } else {
+      lastCb = now;
+      if (video.currentTime === last) return;
+    }
     last = video.currentTime;
-    lastAt = performance.now();
+    lastAt = now;
     fn();
   };
   const raf = () => {
@@ -772,18 +1295,19 @@ const FxSafe = {
     clearTimeout(this.timer);
     if (this.count >= 3) {
       this.off = true;
-      toast(T('js_cameraeffectsareoffforthisclass'), 7000);
+      if (S.bg && S.bg !== 'none' && !S.onFx) this.ask();
+      else toast(T('js_cameraeffectsareoffforthisclass'), 7000);
       if (S.room) renderBar();
       return;
     }
-    toast(T('js_cameraeffectsstoppedforamoment'), 6000);
+    toast(S.bg && S.bg !== 'none' && !S.onFx ? T('js_fxpausedwhilerestart') : T('js_cameraeffectsstoppedforamoment'), 6000);
     this.tries = 0;
     this.timer = setTimeout(() => this.retry(), 3000);
   },
   retry() {
     if (this.off) return;
     if (!this.gpuOk() && ++this.tries < 5) { this.timer = setTimeout(() => this.retry(), 3000); return; }
-    if (!this.gpuOk()) { this.off = true; toast(T('js_cameraeffectsareoffforthisclass2'), 6000); return; }
+    if (!this.gpuOk()) { this.off = true; if (S.bg && S.bg !== 'none' && !S.onFx) this.ask(); else toast(T('js_cameraeffectsareoffforthisclass2'), 6000); return; }
     rebuildCam();
   },
   gpuOk() {
@@ -796,6 +1320,23 @@ const FxSafe = {
       return ok;
     } catch (e) { return false; }
   },
+  // Pause video and let the person choose (3 Dec, privacy): continue without the background effect, or keep the camera off.
+  ask(why) {
+    if (this.asking) return;
+    this.asking = true;
+    if (S.cam && S.cam !== S.camRaw) { try { S.cam.stop(); } catch (e) { /* ignore */ } }
+    S.cam = null;
+    if (S.videoTx) S.videoTx.sender.replaceTrack(null).catch(() => {});
+    try { renderTiles(); } catch (e) { /* not in a meeting yet */ }
+    const o = $('#lm-overlay');
+    const done = () => { this.asking = false; o.hidden = true; };
+    o.hidden = false;
+    o.replaceChildren(h('div', { class: 'lm-card' }, h('h2', {}, T('js_fxunavailable')),
+      h('p', {}, why || T('js_fxpausedask')),
+      h('div', { class: 'row' },
+        h('button', { class: 'lm-primary', onclick: async () => { done(); await setBackground('none', false); if (!S.camOn) await toggleCam(true); } }, T('js_fxcontinue')),
+        h('button', { onclick: async () => { done(); await toggleCam(false); } }, T('js_fxkeepoff')))));
+  },
   // Plain camera now, no graphics work: in the class it is sent as is; on the join screen the preview shows it.
   toRaw() {
     Blur.stop();
@@ -804,6 +1345,13 @@ const FxSafe = {
     try {
       if (S.onFxRaw) { S.onFxRaw(); return; }
       if (!S.camOn || !S.camRaw) return;
+      if (S.bg && S.bg !== 'none') { // 3 Dec (privacy): never fall back to the unblurred room; pause until effects are back
+        if (S.cam && S.cam !== S.camRaw) S.cam.stop();
+        S.cam = null;
+        if (S.videoTx) S.videoTx.sender.replaceTrack(null).catch(() => {});
+        renderTiles();
+        return;
+      }
       if (S.cam && S.cam !== S.camRaw) S.cam.stop();
       S.cam = S.camRaw;
       if (S.videoTx) S.videoTx.sender.replaceTrack(S.cam).catch(() => {});
@@ -822,9 +1370,15 @@ const FxSafe = {
 
 // Effects changes are applied one at a time.
 let camBuild = Promise.resolve();
+let camBuildNext = null; // a rebuild waiting to start (2 Dec)
 function rebuildCam() {
-  camBuild = camBuild.then(rebuildCamNow).catch((e) => console.warn('camera effects', e));
-  return camBuild;
+  // 2 Dec: several changes while one is being applied (quick clicks in the background picker) merge into one next
+  // rebuild that uses the latest settings. Before, each click queued its own full rebuild, one after another.
+  if (!camBuildNext) {
+    camBuildNext = camBuild.then(() => { camBuildNext = null; return rebuildCamNow(); }).catch((e) => console.warn('camera effects', e));
+    camBuild = camBuildNext;
+  }
+  return camBuildNext;
 }
 // Load anything slow (the person cut-out model, the face finder, the background picture) while the current camera
 // keeps playing. Only then is the old picture swapped for the new one, so changing effects never freezes video.
@@ -847,6 +1401,7 @@ async function rebuildCamNow() {
   Look.stop();
   if (S.cam && S.cam !== S.camRaw) S.cam.stop();
   S.cam = await buildCam(S.camRaw);
+  S.fxBuiltAt = Date.now(); // the slow-effects check waits for the new picture to settle
   if (S.videoTx) await S.videoTx.sender.replaceTrack(S.cam);
   renderTiles();
 }
@@ -895,20 +1450,51 @@ function applyCameraPolicy() {
   renderBar();
 }
 
+// Screen sharing with sound. Chrome and Edge show "Also share tab audio" for a tab and "Also share system audio" for
+// the entire screen (Windows; macOS 14.2+ in recent Chrome). Firefox and Safari share pictures only.
+// The meeting tab itself is left out of the picker (it would show the meeting inside itself), and where the browser
+// supports it, the meeting's own sound (other people's voices) is kept out of shared system sound, so nobody hears
+// themselves back.
+const isChromium = !!(navigator.userAgentData && navigator.userAgentData.brands && navigator.userAgentData.brands.some((b) => /Chromium/.test(b.brand)));
 async function toggleScreen() {
   if (S.screen) return stopScreen();
   if (!ME.mod && !C.studentScreenShare && !pol().present) return toast(T('js_screensharingisforteachersin'));
   try {
-    const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 15 }, width: { max: 1920 }, height: { max: 1080 } }, audio: false });
+    const s = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 15, max: 15 }, width: { max: 1920 }, height: { max: 1080 } },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false, restrictOwnAudio: true },
+      systemAudio: 'include',
+      windowAudio: 'window',
+      selfBrowserSurface: 'exclude',
+      surfaceSwitching: 'include',
+    });
     S.screen = s.getVideoTracks()[0];
     S.screen.contentHint = 'detail';
     S.screen.addEventListener('ended', stopScreen);
-    [S.screenTx] = await publish([{ track: S.screen, name: 's', enc: [{ maxBitrate: 2000000, maxFramerate: 15 }] }]);
+    S.screenAudio = s.getAudioTracks()[0] || null;
+    const entries = [{ track: S.screen, name: 's', enc: [{ maxBitrate: 2000000, maxFramerate: 15 }] }];
+    if (S.screenAudio) {
+      S.screenAudio.contentHint = 'music';
+      entries.push({ track: S.screenAudio, name: 'sa', enc: [{ maxBitrate: MUSIC_BITRATE }], music: true });
+    }
+    [S.screenTx, S.screenAudioTx = null] = await publish(entries);
     tuneSender(S.screenTx.sender, 'maintain-resolution');
+    if (S.screenAudio) Recorder.addAudio(S.screenAudio);
     announceTracks();
-    toast(T('js_tippresentingslidesasapdf'), 6000);
+    const surface = (S.screen.getSettings() || {}).displaySurface;
+    if (S.screenAudio) {
+      const ownKept = surface === 'monitor' && !navigator.mediaDevices.getSupportedConstraints().restrictOwnAudio;
+      toast(ownKept ? T('js_sharingwithsoundheadphones') : T('js_sharingwithsound'), 6000);
+    } else if (isChromium && surface !== 'window') {
+      toast(surface === 'monitor' ? T('js_sharingwithoutsoundsystem') : T('js_sharingwithoutsoundtab'), 8000);
+    } else {
+      toast(T('js_tippresentingslidesasapdf'), 6000);
+    }
   } catch (e) {
-    S.screen = null;
+    if (S.screen) S.screen.stop();
+    if (S.screenAudio) S.screenAudio.stop();
+    S.screen = S.screenAudio = null;
+    S.screenTx = S.screenAudioTx = null;
     if (e.name !== 'NotAllowedError') toast((T('js_couldnotsharescreen') + ' ') + e.message);
   }
   renderAll();
@@ -916,12 +1502,14 @@ async function toggleScreen() {
 
 async function stopScreen() {
   if (!S.screen) return;
-  const tr = S.screenTx;
+  const trs = [S.screenTx, S.screenAudioTx].filter(Boolean);
+  if (S.screenAudioTx && S.musicMids) S.musicMids.delete(S.screenAudioTx.mid);
   S.screen.stop();
-  S.screen = null;
-  S.screenTx = null;
+  if (S.screenAudio) S.screenAudio.stop();
+  S.screen = S.screenAudio = null;
+  S.screenTx = S.screenAudioTx = null;
   announceTracks();
-  if (tr) await closeTransceivers([tr]).catch(console.error);
+  if (trs.length) await closeTransceivers(trs).catch(console.error);
   renderAll();
 }
 
@@ -934,8 +1522,77 @@ async function stopScreen() {
 //    If face finding is not available, it simply centres and zooms in a little.
 // The picture is measured on a tiny 48 x 27 copy and the face finder runs on the processor about 3 times a second,
 // so it costs very little and never depends on the graphics chip being fast.
+// Studio look's picture shader (shared by Look.wrap and the merged pass inside Blur).
+const LOOK_FS = `precision mediump float;varying vec2 uv;uniform sampler2D t;uniform vec4 crop;uniform vec3 gain;uniform float lift;
+uniform vec2 fc;uniform float fr;uniform float room;uniform vec2 px;
+vec3 grab(vec2 o){return texture2D(t,crop.xy+o*crop.zw).rgb;}
+void main(){vec2 q=uv;vec3 c=grab(q);
+vec2 e=(uv-fc)/vec2(fr*1.25,fr*2.1);float d=length(e);            /* distance from you (head and shoulders) */
+float w=smoothstep(.75,1.7,d)*room;                                 /* how much "room" this pixel is */
+vec3 bl=c;if(w>.002){bl=vec3(0.);float n=0.;
+for(int i=-2;i<=2;i++){for(int j=-2;j<=2;j++){vec2 o=vec2(float(i),float(j))*px*(1.5+7.*w);bl+=grab(q+o);n+=1.;}}
+bl/=n;}
+vec3 sm=(grab(q+vec2(px.x,0.))+grab(q-vec2(px.x,0.))+grab(q+vec2(0.,px.y))+grab(q-vec2(0.,px.y)))*.25;
+c=mix(c,bl,w*.85);                                                  /* soft background */
+c+=(c-sm)*.45*(1.-w);                                               /* crisper you */
+c*=gain;
+c=c+lift*(1.-c)*(1.-c)*.5;                                          /* lift shadows */
+c*=1.+.20*exp(-d*d*1.4)-.26*w;                                      /* key light on you, room a little darker */
+float l=dot(c,vec3(.299,.587,.114));c=mix(vec3(l),c,1.10-.25*w);    /* colour on you, calmer room */
+c=c*(1.+.35*c)/(1.+.35*c*c+.0001)*1.02;                              /* gentle film curve */
+c=mix(vec3(.5),c,1.05);
+gl_FragColor=vec4(clamp(c,0.,1.),1.);}`;
 const Look = {
   video: null, gl: null, track: null, loopOff: null, face: null, faceLoading: null,
+  // Studio look's light, colour and face measuring, for the merged pass inside Blur (all effects in one graphics pass,
+  // 26 Nov). Same steps and timings as Look.wrap: light every 400 ms, face every 330 ms, eased so nothing jumps.
+  engine(video) {
+    const tiny = h('canvas', { width: 48, height: 27 });
+    const tx = tiny.getContext('2d', { willReadFrequently: true });
+    const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+    const fw = 256, fh = Math.round(256 * vh / vw);
+    const fcv = h('canvas', { width: fw, height: fh });
+    const fx = fcv.getContext('2d');
+    const cur = { g: [1, 1, 1], lift: 0, fx: 0.5, fy: 0.42, fr: 0.16 };
+    const tgt = { g: [1, 1, 1], lift: 0, fx: 0.5, fy: 0.42, fr: 0.16 };
+    let lastLight = 0, lastFace = 0, face = null;
+    this.faceFinder().then((f) => { face = f || null; }).catch(() => {});
+    return (now) => {
+      if (video.readyState >= 2 && now - lastLight > 400) {
+        lastLight = now;
+        tx.drawImage(video, 0, 0, 48, 27);
+        const px = tx.getImageData(0, 0, 48, 27).data;
+        let r = 0, g = 0, b = 0;
+        for (let i = 0; i < px.length; i += 4) { r += px[i]; g += px[i + 1]; b += px[i + 2]; }
+        const n = px.length / 4; r /= n * 255; g /= n * 255; b /= n * 255;
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const aim = 0.3 + 0.32 * S.lookBright;
+        const ex = Math.max(0.6, Math.min(1.8, aim / Math.max(lum, 0.05)));
+        const m = (r + g + b) / 3;
+        const wb = [r, g, b].map((c) => Math.max(0.9, Math.min(1.12, Math.pow(m / Math.max(c, 0.02), 0.35))));
+        tgt.g = wb.map((k) => k * ex);
+        tgt.lift = Math.max(0, Math.min(0.4, (aim - 0.05 - lum) * 1.3));
+      }
+      if (face && video.readyState >= 2 && now - lastFace > 330) {
+        lastFace = now;
+        try {
+          fx.drawImage(video, 0, 0, fw, fh);
+          const res = face.detectForVideo(fcv, now);
+          const d = res && res.detections && res.detections[0];
+          if (d && d.boundingBox) {
+            const bb = d.boundingBox;
+            tgt.fx = (bb.originX + bb.width / 2) / fw;
+            tgt.fy = (bb.originY + bb.height / 2) / fh;
+            tgt.fr = Math.max(0.08, Math.min(0.35, bb.width / fw));
+          }
+        } catch (e) { /* keep the last position */ }
+      }
+      cur.lift += (tgt.lift - cur.lift) * 0.06;
+      cur.fx += (tgt.fx - cur.fx) * 0.12; cur.fy += (tgt.fy - cur.fy) * 0.12; cur.fr += (tgt.fr - cur.fr) * 0.08;
+      cur.g = cur.g.map((k, i) => k + (tgt.g[i] - k) * 0.06);
+      return cur;
+    };
+  },
   async faceFinder() {
     if (this.face !== null) return this.face;
     // The face finder model comes from Google and jsDelivr; the site administrator can turn that off.
@@ -975,25 +1632,7 @@ const Look = {
       // One light graphics pass. Around your face: a soft key light and a touch of sharpening. Away from you: the room
       // goes a little softer, darker and calmer, like a portrait lens. Plus auto exposure, white balance and a gentle
       // film-style tone curve. No cut-out model is needed (the face finder is tiny), so it suits ordinary computers.
-      const fs = `precision mediump float;varying vec2 uv;uniform sampler2D t;uniform vec4 crop;uniform vec3 gain;uniform float lift;
-uniform vec2 fc;uniform float fr;uniform float room;uniform vec2 px;
-vec3 grab(vec2 o){return texture2D(t,crop.xy+o*crop.zw).rgb;}
-void main(){vec2 q=uv;vec3 c=grab(q);
-vec2 e=(uv-fc)/vec2(fr*1.25,fr*2.1);float d=length(e);            /* distance from you (head and shoulders) */
-float w=smoothstep(.75,1.7,d)*room;                                 /* how much "room" this pixel is */
-vec3 bl=vec3(0.);float n=0.;
-for(int i=-2;i<=2;i++){for(int j=-2;j<=2;j++){vec2 o=vec2(float(i),float(j))*px*(1.5+7.*w);bl+=grab(q+o);n+=1.;}}
-bl/=n;
-vec3 sm=(grab(q+vec2(px.x,0.))+grab(q-vec2(px.x,0.))+grab(q+vec2(0.,px.y))+grab(q-vec2(0.,px.y)))*.25;
-c=mix(c,bl,w*.85);                                                  /* soft background */
-c+=(c-sm)*.45*(1.-w);                                               /* crisper you */
-c*=gain;
-c=c+lift*(1.-c)*(1.-c)*.5;                                          /* lift shadows */
-c*=1.+.20*exp(-d*d*1.4)-.26*w;                                      /* key light on you, room a little darker */
-float l=dot(c,vec3(.299,.587,.114));c=mix(vec3(l),c,1.10-.25*w);    /* colour on you, calmer room */
-c=c*(1.+.35*c)/(1.+.35*c*c+.0001)*1.02;                              /* gentle film curve */
-c=mix(vec3(.5),c,1.05);
-gl_FragColor=vec4(clamp(c,0.,1.),1.);}`;
+      const fs = LOOK_FS;
       const sh = (type, src) => { const x = gl.createShader(type); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(x)); return x; };
       const pr = gl.createProgram();
       gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs));
@@ -1093,8 +1732,9 @@ gl_FragColor=vec4(clamp(c,0.,1.),1.);}`;
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         } catch (err) { return FxSafe.fail('look', err && err.message); }
       };
-      this.loopOff = frameLoop(video, draw, () => this.video === video);
-      const out = cv.captureStream(fps).getVideoTracks()[0];
+      this.loopOff = frameLoop(video, () => { draw(); if (cv._t) cv._t.requestFrame(); }, () => this.video === video); // hand each drawn frame on (26 Nov)
+      let out = cv.captureStream(0).getVideoTracks()[0];
+    if (out && typeof out.requestFrame === 'function') { cv._t = out; out.requestFrame(); } else { if (out) out.stop(); out = cv.captureStream(fps).getVideoTracks()[0]; }
       out.contentHint = 'motion';
       this.track = out;
       return out;
@@ -1147,23 +1787,39 @@ const Blur = {
     });
     // The multiclass model separates hair, face, body and clothes from the background much more cleanly than the
     // basic selfie model; fall back to the basic one on devices that cannot run it.
+    // Built-in (Intel) or software graphics: the basic selfie model first. It is 2-3x lighter, so the cut-out is refreshed
+    // often enough to follow you (the detailed model fell to the lightest level on Intel UHD, 26 Nov). Strong GPUs keep the detailed one.
+    const weak = Net.softwareGl() || /intel/i.test(Net._gpu || '');
+    const MULTI = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite', SELFIE = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
     try {
-      this.segmenter = await make('https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite');
-      this.multiclass = true;
+      this.segmenter = await make(weak ? SELFIE : MULTI);
+      this.multiclass = !weak;
     } catch (e) {
-      this.segmenter = await make('https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite');
-      this.multiclass = false;
+      try {
+        this.segmenter = await make(weak ? MULTI : SELFIE);
+        this.multiclass = weak;
+      } catch (e2) {
+        // 30 Nov: neither model would start on the graphics chip (some laptops, Macs and tablets), which showed
+        // "Background effects are not available". Run the light model on the processor instead.
+        if (this.cpu) throw e2;
+        this.cpu = true;
+        this.segmenter = await make(SELFIE);
+        this.multiclass = false;
+      }
     }
   },
-  async wrap(raw, mode = 'blur') {
+  async wrap(raw, mode = 'blur', opts = null) {
     // 1) Native platform blur (Chrome on some OSes) costs no CPU.
     if (mode === 'blur') try {
       const caps = raw.getCapabilities ? raw.getCapabilities() : {};
       if (caps.backgroundBlur && caps.backgroundBlur.includes(true)) {
-        await raw.applyConstraints({ backgroundBlur: true });
+        await raw.applyConstraints(camSize(raw, { backgroundBlur: true }));
+        raw.__nativeBlur = true;
         return raw;
       }
     } catch (e) { /* fall through */ }
+    // 3 Dec: test switch for the privacy prompt (add #fxfail to the address)
+    if (/fxfail/.test(location.hash)) { this.failed = true; return raw; }
     // 2) MediaPipe segmentation on a small copy of the frame, then a GPU compositor that refines the edge with the
     //    full-resolution picture (joint bilateral upsampling), smooths it over time to stop flicker, and blends softly.
     try {
@@ -1185,7 +1841,36 @@ const Blur = {
       const mask = new Uint8Array(sw * sh);
       let prev = new Float32Array(sw * sh);
       let prevB = new Float32Array(sw * sh);
+      let prevS = new Uint8Array(sw * sh), prevSB = new Uint8Array(sw * sh); // last solid silhouette (0/1), for hole hysteresis
       let havePrev = false;
+      // 2 Dec: clean plate. The app learns what the room looks like well away from you, and keeps it up to date.
+      const GW = 320, GH = Math.max(9, Math.round(320 * hh / w));
+      const gCan = h('canvas', { width: GW, height: GH });
+      const gCtx = gCan.getContext('2d', { willReadFrequently: true });
+      const plate = new Float32Array(GW * GH * 3), seen = new Uint16Array(GW * GH);
+      const gCov = new Float32Array(GW * GH), gCnt = new Float32Array(GW * GH), gDist = new Float32Array(GW * GH);
+      const gLum = new Float32Array(GW * GH), gStill = new Uint8Array(GW * GH);
+      const pArr = new Float32Array(sw * sh), eDist = new Float32Array(sw * sh), cellOf2 = new Int32Array(sw * sh);
+      const soB = new Uint8Array(sw * sh), soL = new Int32Array(sw * sh), soQ = new Int32Array(sw * sh), soM = new Uint8Array(sw * sh), soD = new Float32Array(sw * sh), soO = new Float32Array(sw * sh), soP = new Float32Array(sw * sh); let soR = null, soH = null; const soP2 = new Float32Array(sw * sh);
+      // Room evidence from the clean plate (per crop pixel) and the plate-resolution camera picture.
+      let plateGd = null;
+      const pzRoom = new Float32Array(sw * sh);
+      // 2 Dec (v2.3, with ChatGPT): head-anchored accessory memory. Headphones, a hat or a headband are learned in coordinates
+      // relative to your face (centre and size of the face), so they move with your head instead of being re-detected
+      // every frame. Only class 5 (accessories) seen on you, never matching the room, and seen at the same place on your
+      // head from two head positions (so a chair, which stays put while your head moves, never qualifies).
+      const AG = 96, AN = AG * AG;
+      const acConf = new Float32Array(AN), acAlpha = new Float32Array(AN), acObs = new Uint8Array(AN), acVer = new Uint8Array(AN);
+      const acPx = new Float32Array(AN), acPy = new Float32Array(AN);
+      const acP = new Float32Array(sw * sh);
+      let hd = null, hdSeen = 0, hdStill = 0;
+      // Head-anchored lookups for a pixel of this frame's crop (3 Dec, review round 1). acP is built later in the detection,
+      // so the room-memory steps that run before it use these instead of last detection's acP (which belonged to the old crop).
+      const acCell = (i) => { if (!hd) return -1; const fx = mroi.x + ((i % sw) + 0.5) / sw * mroi.w, fy = mroi.y + (Math.floor(i / sw) + 0.5) / sh * mroi.h;
+        const uu = (fx - hd.cx) / hd.fw, vv = (fy - hd.cy) / hd.fh; if (uu < -1.55 || uu >= 1.55 || vv < -1.7 || vv >= 1.2) return -1;
+        return Math.floor((vv + 1.7) / 2.9 * AG) * AG + Math.floor((uu + 1.55) / 3.1 * AG); };
+      const acAt = (i) => { const c = acCell(i); return c >= 0 && acEst[c] && acObs[c] > 8 && acVer[c] ? acAlpha[c] : 0; };
+      const acCon = new Uint8Array(AN), acEst = new Uint8Array(AN); let lpx = -9, lpy = -9;
       // (1) Crop around you: the detector looks at a box around the person found last time, not the whole room, so
       //     ears, hair and fingers get more detail. The detector squares its input anyway, so the box can take your
       //     shape (less stretching than the full 16:9 frame). Normalised 0..1.
@@ -1198,7 +1883,7 @@ const Blur = {
       let bandY = [0.33, 0.66];
       let segAt = 0;
       // (4) Quality levels: 0 = detector every frame, full edge detail; 3 = for slow computers.
-      const TIERS = [{ every: 0, guide: 640 }, { every: 33, guide: 640 }, { every: 50, guide: 480 }, { every: 80, guide: 320 }];
+      const TIERS = [{ every: 0, guide: 640, full: true }, { every: 33, guide: 640, full: true }, { every: 50, guide: 480 }, { every: 80, guide: 320 }, { every: 125, guide: 320 }, { every: 200, guide: 256 }]; // last two: lighter levels for built-in graphics (Intel UHD drew Blur at 10 fps, 26 Nov)
       let tier = this.cpu ? 2 : 0;
       let winCost = 0, winN = 0, goodWins = 0, badWins = 0, slowRun = 0, lastTierChange = 0;
       // Where in the picture something is really moving (a waving arm), from a coarse frame-to-frame comparison of the
@@ -1221,9 +1906,11 @@ const Blur = {
             const fx = nx + (x + 0.5) / sw * nw;
             const ox = Math.floor((fx - roi.x) / roi.w * sw);
             prevB[y * sw + x] = (ox >= 0 && oy >= 0 && ox < sw && oy < sh) ? prev[oy * sw + ox] : 0;
+            prevSB[y * sw + x] = (ox >= 0 && oy >= 0 && ox < sw && oy < sh) ? prevS[oy * sw + ox] : 0;
           }
         }
-        const t = prev; prev = prevB; prevB = t;
+      const t = prev; prev = prevB; prevB = t;
+        const tS = prevS; prevS = prevSB; prevSB = tS;
         roi.x = nx; roi.y = ny; roi.w = nw; roi.h = nh;
       };
       const full = () => moveRoi(0, 0, 1, 1);
@@ -1237,7 +1924,7 @@ const Blur = {
             if (mask[y * sw + x] > 128) { n++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
           }
         }
-        if (n < sw * sh * 0.004) { full(); vel[0] = vel[1] = vel[2] = 0; lastC.fill(null); return; }
+        if (nobody || n < sw * sh * 0.004) { full(); vel[0] = vel[1] = vel[2] = 0; lastC.fill(null); return; }
         const fx = (x) => roi.x + x / sw * roi.w;
         const fy = (y) => roi.y + y / sh * roi.h;
         const bx0 = fx(x0), bx1 = fx(x1 + 1), by0 = fy(y0), by1 = fy(y1 + 1);
@@ -1253,7 +1940,7 @@ const Blur = {
         for (let b = 0; b < 3; b++) {
           if (sn[b] < 20) { vel[b] = 0; lastC[b] = null; continue; }
           const c = fx(sx[b] / sn[b]);
-          if (lastC[b] !== null && dt > 0 && dt < 300) vel[b] = vel[b] * 0.4 + ((c - lastC[b]) / dt) * 0.6;
+          if (lastC[b] !== null && dt > 0 && dt < 300) vel[b] = vel[b] * 0.4 + ((c - lastC[b]) / dt) * 0.6; else vel[b] = 0;
           lastC[b] = c;
         }
         // Next crop: the box around you plus a generous margin (wider when moving), at least a third of the frame.
@@ -1268,7 +1955,7 @@ const Blur = {
           const nw = Math.min(1, Math.max(tw, roi.w) * 1.3);
           const nh = Math.min(1, Math.max(th, roi.h) * 1.3);
           moveRoi(...boxAt((bx0 + bx1) / 2, (by0 + by1) / 2, nw, nh));
-        } else if (Math.abs(tx - roi.x) > 0.03 || Math.abs(ty - roi.y) > 0.03 || Math.abs(tw - roi.w) > 0.015 || Math.abs(th - roi.h) > 0.015) {
+        } else if (!(hd && hdStill >= 3) && (Math.abs(tx - roi.x) > 0.03 || Math.abs(ty - roi.y) > 0.03 || Math.abs(tw - roi.w) > 0.015 || Math.abs(th - roi.h) > 0.015)) {
           // Dead zone and easing stop the crop from jittering.
           moveRoi(roi.x + (tx - roi.x) * 0.5, roi.y + (ty - roi.y) * 0.5, roi.w + (tw - roi.w) * 0.5, roi.h + (th - roi.h) * 0.5);
         }
@@ -1299,6 +1986,9 @@ const Blur = {
       // on patterns in the room. Pass 2 (full resolution): composite.
       let gw = Math.min(w, TIERS[tier].guide);
       let gh = Math.round(gw * hh / w);
+      // Full-resolution edge only on real graphics cards (built-in Intel or software graphics keep the guide size).
+      const fullOk = !(Net.softwareGl() || /intel/i.test(Net._gpu || ''));
+      let aw = TIERS[tier].full && fullOk ? w : gw, ah = TIERS[tier].full && fullOk ? hh : gh; // size of the edge picture
       const vs = 'attribute vec2 p;varying vec2 uv;void main(){uv=vec2(p.x*.5+.5,.5-p.y*.5);gl_Position=vec4(p,0.,1.);}';
       // The mask arrives for the crop box (roi); outside it is room, unless the box edge is the frame edge (lim).
       // shf slides each third of you sideways by the predicted movement on frames without a fresh detection.
@@ -1312,10 +2002,9 @@ float m=mk(o);float sp=exp(-dot(d,d)*.18);float w=sp*exp(-dot(dc,dc)*20.);s+=m*w
    your real edge; colour alone would let a dark room behind dark hair bulge into the outline */
 /* colour may pull the outline in freely, but only push it out a little: a room the same colour as your clothes
    (white board behind a white shirt) can't be pulled in with you */
-float gm=g/gs;float r=min(mix(gm,s/ws,.35),gm+.08);gl_FragColor=vec4(r,r,r,1.);}`;
-      // Blur like Google Meet: a quarter-size copy of the room with you left out (each pixel weighted by how much it
-      // is room), then a wide, even Gaussian blur in two directions, twice. The weights travel with the colours, so you
-      // are never smeared into the room and the blur is equally smooth right up to your edge (no blocks).
+float gm=g/gs;float eW=1.-smoothstep(.2,.48,abs(gm-.5));float r=clamp(gm+clamp(0.5*eW*(s/max(ws,1e-5)-gm),-0.1,0.1),0.,1.);gl_FragColor=vec4(r,0.,r,1.);}`;
+      // Edge-aware portrait blur: downsample the background separately, then apply a smooth Gaussian blur.
+      // Carrying each pixel's background weight with its colour keeps the subject out of the blur.
       const fsDown = `precision mediump float;varying vec2 uv;uniform sampler2D vid,alp;uniform vec2 vpx;
 float al(vec2 p){return texture2D(alp,vec2(p.x,1.-p.y)).r;}
 void main(){vec3 s=vec3(0.);float ws=0.;vec3 all=vec3(0.);
@@ -1327,31 +2016,20 @@ vec4 fb(vec2 p){return texture2D(src,vec2(p.x,1.-p.y));}
 void main(){vec3 s=vec3(0.);float ws=0.;float kw=0.;vec3 all=vec3(0.);
 for(int i=-6;i<=6;i++){float k=exp(-float(i*i)/14.);vec4 t=fb(uv+dir*float(i));s+=t.rgb*t.a*k;ws+=t.a*k;kw+=k;all+=t.rgb*k;}
 gl_FragColor=vec4(ws>.0005?s/ws:all/kw,ws/kw);}`;
-      // Composite: you over the blurred room (or the picture) with a soft edge a couple of pixels wide. On the edge,
-      // the colour is eased towards the average of the nearby pixels that are clearly you, which removes the room
-      // and the dark rim webcams add next to bright clothes, without patches.
-      const fs = `precision mediump float;varying vec2 uv;uniform sampler2D vid,alp,bg,blr,loc;uniform vec2 vpx;uniform float bb;
+      // Composite: you over the blurred room (or the picture), one plain alpha blend, the same alpha in both modes
+      // (3 Dec, .11: the edge recolouring, the picture-only colour subtraction and the extra edge mix were removed; they
+      // pulled room and skin colours into the edge and thinned the headphones).
+      const fs = `precision mediump float;varying vec2 uv;uniform sampler2D vid,alp,bg,blr;uniform float bb,zm;
 float al(vec2 p){return texture2D(alp,vec2(p.x,1.-p.y)).r;}
-void main(){vec3 c=texture2D(vid,uv).rgb;float r=al(uv);
-vec3 room=texture2D(blr,vec2(uv.x,1.-uv.y)).rgb;
+void main(){vec2 U=.5+(uv-.5)/zm;vec3 c=texture2D(vid,U).rgb;float r=al(U);
+vec3 room=texture2D(blr,vec2(U.x,1.-U.y)).rgb;
 
-/* a picture sits a little tighter round you than blur (as Google Meet does) */
-float a=bb>.5?smoothstep(.29,.645,r):smoothstep(.32,.67,r);
-/* on the soft edge, a pixel that looks just like the room behind you (a white board) is room, not you: fade it out,
-   so no glowing halo of the real room shows around you */
-vec4 lr=texture2D(loc,vec2(uv.x,1.-uv.y));
-float sim=1.-smoothstep(.07,.24,min(length(c-room),lr.a>.05?length(c-lr.rgb):9.));a*=1.-sim*(1.-smoothstep(.75,.97,a));
+/* unsure = room: the outline sits on the 50% line of the guide (a soft step from 0.3 to 0.7) */
+float a=smoothstep(0.3,0.7,r);
 vec3 b=bb>.5?room:texture2D(bg,uv).rgb;
-float z=smoothstep(.05,.3,r)*(1.-smoothstep(.75,.97,r));
-if(z>.01){vec3 s=vec3(0.);float ws=0.;
-for(int i=-2;i<=2;i++){for(int j=-2;j<=2;j++){vec2 o=uv+vec2(float(i),float(j))*vpx*1.5;float k=smoothstep(.6,.95,al(o));s+=texture2D(vid,o).rgb*k;ws+=k;}}
-if(ws>.3)c=mix(c,s/ws,z*.7);}
-/* picture: edge pixels are part you, part real room; take the room's colour (known from the room-only blur) back out,
-   so no fringe of the real room shows against the picture */
-if(bb<.5&&a>.01&&a<.99){vec3 F=clamp((c-(1.-a)*room)/max(a,.3),0.,1.);c=mix(c,F,(1.-a)*.85);}
-float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,a),1.);}`;
+gl_FragColor=vec4(mix(b,c,a),1.);}`;
       const sh_ = (type, src) => { const x = gl.createShader(type); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(x)); return x; };
-      const prog = (f) => { const p = gl.createProgram(); gl.attachShader(p, sh_(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh_(gl.FRAGMENT_SHADER, f)); gl.linkProgram(p); return p; };
+      const prog = (f) => { const p = gl.createProgram(); gl.attachShader(p, sh_(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh_(gl.FRAGMENT_SHADER, f)); gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('blur pass did not link: ' + gl.getProgramInfoLog(p)); return p; };
       const pG = prog(fsGuide);
       const pr = prog(fs);
       const pD = prog(fsDown);
@@ -1373,11 +2051,12 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
       const tMsk = mkTex(1);
       const tBg = mkTex(2);
       const tAlp = mkTex(3);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, aw, ah, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       const mkFb = (tex) => {
         const f = gl.createFramebuffer();
         gl.bindFramebuffer(gl.FRAMEBUFFER, f);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('blur framebuffer incomplete');
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         return f;
       };
@@ -1391,11 +2070,74 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, bw, bh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       const fbA = mkFb(tA);
       const fbB = mkFb(tB);
-      // A lightly blurred copy of the room only (no you): the local room colour right next to you, used to recognise
-      // room pixels on your edge (a white board) and fade them out.
-      const tC = mkTex(6);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, bw, bh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-      const fbC = mkFb(tC);
+      // Studio look and Smooth skin as extra passes in this same graphics context (26 Nov): the camera frame is uploaded
+      // once and the result captured once, instead of three chained stages. Their own shaders (LOOK_FS, SMOOTH_FS).
+      // These passes draw with uv.y going up, so their output sits in memory the same way as an uploaded camera frame.
+      let pre = null;
+      if (opts && (opts.look || opts.smooth)) {
+        const vsPre = 'attribute vec2 p;varying vec2 uv;void main(){uv=vec2(p.x*.5+.5,p.y*.5+.5);gl_Position=vec4(p,0.,1.);}';
+        const mkPre = (f) => {
+          const p = gl.createProgram();
+          gl.attachShader(p, sh_(gl.VERTEX_SHADER, vsPre));
+          gl.attachShader(p, sh_(gl.FRAGMENT_SHADER, f));
+          gl.linkProgram(p);
+          if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('effect pass did not link');
+          const l = gl.getAttribLocation(p, 'p');
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.enableVertexAttribArray(l);
+          gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 0, 0);
+          gl.useProgram(p);
+          gl.uniform1i(gl.getUniformLocation(p, 't'), 7);
+          gl.uniform2f(gl.getUniformLocation(p, 'px'), 1 / w, 1 / hh);
+          return p;
+        };
+        // The camera picture texture becomes the output of these passes.
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tVid);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, hh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        const fbVid = mkFb(tVid);
+        const passes = [];
+        if (opts.look) {
+          const p = mkPre(LOOK_FS);
+          gl.uniform4f(gl.getUniformLocation(p, 'crop'), 0, 0, 1, 1);
+          gl.uniform1f(gl.getUniformLocation(p, 'room'), 0); // a background effect is on: the room is replaced anyway
+          passes.push({ p, look: Look.engine(video), uGain: gl.getUniformLocation(p, 'gain'), uLift: gl.getUniformLocation(p, 'lift'), uFc: gl.getUniformLocation(p, 'fc'), uFr: gl.getUniformLocation(p, 'fr') });
+          Look.ok = true;
+        }
+        if (opts.smooth) { passes.push({ p: mkPre(SMOOTH_FS) }); Smooth.ok = true; }
+        let tMid = null, fbMid = null;
+        if (passes.length > 1) {
+          tMid = mkTex(7);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, hh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          fbMid = mkFb(tMid);
+        }
+        const tRaw = mkTex(7);
+        pre = () => {
+          const now = performance.now();
+          gl.activeTexture(gl.TEXTURE7);
+          gl.bindTexture(gl.TEXTURE_2D, tRaw);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
+          gl.viewport(0, 0, w, hh);
+          passes.forEach((s, i) => {
+            if (i > 0) gl.bindTexture(gl.TEXTURE_2D, tMid);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, i === passes.length - 1 ? fbVid : fbMid);
+            gl.useProgram(s.p);
+            if (s.look) {
+              const c = s.look(now);
+              gl.uniform3f(s.uGain, c.g[0], c.g[1], c.g[2]);
+              gl.uniform1f(s.uLift, c.lift);
+              gl.uniform2f(s.uFc, c.fx, c.fy);
+              gl.uniform1f(s.uFr, c.fr);
+            }
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          });
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, tVid);
+        };
+        // Leave the state as the rest of the setup expects it.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      }
       gl.useProgram(pD);
       gl.uniform1i(gl.getUniformLocation(pD, 'vid'), 0);
       gl.uniform1i(gl.getUniformLocation(pD, 'alp'), 3);
@@ -1415,12 +2157,13 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
       gl.uniform1f(uRad, 1.8);
       gl.uniform2f(uGpx, 1 / gw, 1 / gh);
       // Change the edge-detail resolution (quality levels).
-      const setGuide = (n) => {
+      const setGuide = (n, fullRes) => {
         gw = Math.min(w, n);
         gh = Math.round(gw * hh / w);
+        aw = fullRes ? w : gw; ah = fullRes ? hh : gh;
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, tAlp);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gw, gh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, aw, ah, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
         gl.useProgram(pG);
         gl.uniform2f(uGpx, 1 / gw, 1 / gh);
       };
@@ -1430,7 +2173,7 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
         tier = t;
         lastTierChange = performance.now();
         goodWins = badWins = 0;
-        if (Math.min(w, TIERS[t].guide) !== gw) setGuide(TIERS[t].guide);
+        setGuide(TIERS[t].guide, !!TIERS[t].full && fullOk);
       };
       this.quality = () => ({ tier, roi: { ...roi }, vel: vel.slice() }); // for testing
       this.setTier = setTier;
@@ -1439,14 +2182,15 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
       gl.uniform1i(gl.getUniformLocation(pr, 'bg'), 2);
       gl.uniform1i(gl.getUniformLocation(pr, 'alp'), 3);
       gl.uniform1i(gl.getUniformLocation(pr, 'blr'), 4);
-      gl.uniform1i(gl.getUniformLocation(pr, 'loc'), 6);
       gl.uniform1f(gl.getUniformLocation(pr, 'bb'), blurOn ? 1 : 0);
+      const uZm = gl.getUniformLocation(pr, 'zm');
+      gl.uniform1f(uZm, 1);
+      let zCur = 1; // Studio look zoom in the merged pass (2 Dec): the cut-out still sees the whole camera picture
       // Blur strength (the slider): the spacing of the blur samples. 0 = light, 1 = strong. Changes live.
       let step = 2;
-      const setAmount = (amt) => { step = 0.6 + 2.0 * Math.max(0, Math.min(1, amt)); };
+      const setAmount = (amt) => { step = 1.0 + 2.6 * Math.max(0, Math.min(1, amt)); }; // stronger, closer to Google Meet (2 Dec)
       setAmount(S.blurAmt);
       this.setAmount = setAmount;
-      gl.uniform2f(gl.getUniformLocation(pr, 'vpx'), 1 / w, 1 / hh);
       if (bgCanvas) {
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, tBg);
@@ -1458,6 +2202,7 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
       let lastT = -1;
       let lastMark = 0;
       let lastSeg = 0;
+      let lastFullCheck = 0, nobody = false; // whole-picture check (2 Dec)
       const frame = () => {
         if (this.video !== video) return;
         try {
@@ -1467,8 +2212,8 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
           lastT = video.currentTime;
           // The person cut-out runs about 15 times a second (smoothed between runs); the picture itself is drawn
           // at the full camera frame rate. This halves the work and keeps video smooth on ordinary computers.
-          // Like Google Meet: the cut-out is worked out for every camera frame, so it always matches the picture
-          // (a cut-out from an earlier frame shows a halo when you move). Slower computers without graphics
+          // Recompute the cut-out for each camera frame so it stays aligned with movement and avoids edge halos.
+          // Slower computers without graphics
           // acceleration for the detector do it every other frame.
           const t0 = performance.now();
           const segNow = studio || t0 - lastSeg >= TIERS[tier].every;
@@ -1477,12 +2222,61 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
             mroi = { x: roi.x, y: roi.y, w: roi.w, h: roi.h };
             sctx.drawImage(video, roi.x * w, roi.y * hh, roi.w * w, roi.h * hh, 0, 0, sw, sh);
           }
+                    // 2 Dec: whole-picture check. The detector normally sees a crop around you (more detail), but a crop shows none
+          // of the room, so once you leave it takes the empty chair for you and the crop stays locked on it (measured:
+          // whole picture 2% person, crop 18-28%). About 1.5 times a second, also look at the whole picture:
+          // - nobody there (no hair or face seen by the detailed model): blur everything and stop
+          //   cropping until someone appears;
+          // - the whole picture finds far less of a person inside the crop than the crop's own cut-out: the crop is
+          //   stale, so start again from the whole picture.
+          if (!studio && segNow && t0 - lastFullCheck > 650) {
+            lastFullCheck = t0;
+            sctx.drawImage(video, 0, 0, w, hh, 0, 0, sw, sh);
+            let fullAll = 0, fullIn = 0, headPx = 0, maskIn = 0;
+            this.segmenter.segmentForVideo(small, t0 - 1, (res) => {
+              const ms = res.confidenceMasks;
+              const c0 = ms[0].getAsFloat32Array();
+              const hairC = this.multiclass && ms[1] ? ms[1].getAsFloat32Array() : null;
+              const faceC = this.multiclass && ms[3] ? ms[3].getAsFloat32Array() : null;
+              for (let y = 0; y < sh; y++) {
+                const fy = (y + 0.5) / sh;
+                const inY = fy >= roi.y && fy <= roi.y + roi.h;
+                for (let x = 0; x < sw; x++) {
+                  const i = y * sw + x;
+                  const p = this.multiclass ? 1 - c0[i] : c0[i];
+                  if (p > 0.5) {
+                    fullAll++;
+                    const fx = (x + 0.5) / sw;
+                    if (inY && fx >= roi.x && fx <= roi.x + roi.w) fullIn++;
+                  }
+                  if (hairC && (hairC[i] > 0.5 || faceC[i] > 0.5)) headPx++;
+                }
+              }
+            });
+            for (let i = 0; i < mask.length; i++) if (mask[i] > 128) maskIn++;
+            const N = sw * sh;
+            const wasNobody = nobody;
+            // Detailed model: nobody unless it sees hair or a face (an empty chair scores 2-8% "person" but 0% hair and
+            // face), or a big person area (someone close with their head out of shot). Basic model: almost no person.
+            nobody = this.multiclass ? (headPx < N * 0.002 && fullAll < N * 0.15) : fullAll < N * 0.015;
+            const cropped = roi.w < 0.999 || roi.h < 0.999;
+            const maskArea = maskIn * roi.w * roi.h / N;
+            const stale = cropped && maskArea > 0.01 && fullIn / N < maskArea * 0.35;
+            if (stale || (nobody && cropped) || (wasNobody && !nobody)) {
+              full();
+              prev.fill(0); havePrev = false;
+              vel[0] = vel[1] = vel[2] = 0; lastC.fill(null);
+            }
+            sctx.drawImage(video, roi.x * w, roi.y * hh, roi.w * w, roi.h * hh, 0, 0, sw, sh);
+            mroi = { x: roi.x, y: roi.y, w: roi.w, h: roi.h };
+          }
           if (!studio && segNow) this.segmenter.segmentForVideo(small, t0, (res) => {
             const ms = res.confidenceMasks;
             const bgConf = ms[0].getAsFloat32Array();
+              const hairConf = this.multiclass && ms[1] ? ms[1].getAsFloat32Array() : null; // multiclass category 1 = hair
+          const faceH = this.multiclass && ms[3] ? ms[3].getAsFloat32Array() : null; // face counts as head too (2 Dec)
             // Person = 1 - background (multiclass category 0 is background; the basic model's single mask is the person).
-            // (2) Steady outline: how much are you moving? (share of your pixels that changed a lot, plus how fast you
-            // were moving at the last detection). Edge wobble from the detector is a small share; real movement is big.
+            // (2) Motion map: where the picture changed since the last detection (a coarse 64-wide grid), used by the outline.
             motCtx.drawImage(video, 0, 0, MW, MH);
             const md = motCtx.getImageData(0, 0, MW, MH).data;
             const lum = new Float32Array(MW * MH);
@@ -1500,24 +2294,221 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
                 motMap[y * MW + x] = m;
               }
             }
-            let big = 0, body = 0;
-            for (let i = 0; i < mask.length; i++) {
-              const pers = this.multiclass ? 1 - bgConf[i] : bgConf[i];
-              if (pers > .5 || prev[i] > .5) { body++; if (Math.abs(pers - prev[i]) > .5) big++; }
+            // 2 Dec: clean plate. Near your outline, a pixel the model calls "you" that looks exactly like the room learned at that
+          // spot is the room (a chair wing or a stair rail touching your head, chair pieces as you walk back in). Never deep
+          // inside you, never face or skin. The room is learned only well away from you (8 cells, about 32 camera pixels) and
+          // only where the picture has stayed unchanged for 5 frames, so a moving arm or motion blur is never stored as room.
+          // Tested on a recorded 3.5-minute routine against the previous engine: chair wing, stair rail and walk-in chair
+          // pieces gone, no holes in the person, empty room unchanged; about 9 ms more per frame. Off on the lightest levels.
+          {
+            for (let i = 0; i < pArr.length; i++) pArr[i] = this.multiclass ? 1 - bgConf[i] : bgConf[i];
+            plateGd = null;
+            if (tier <= 2) {
+              gCtx.drawImage(video, 0, 0, GW, GH);
+              const gd = gCtx.getImageData(0, 0, GW, GH).data;
+              const p5T = this.multiclass && ms[5] ? ms[5].getAsFloat32Array() : null;
+              plateGd = gd;
+              const skinC = this.multiclass && ms[2] ? ms[2].getAsFloat32Array() : null;
+              const faceC2 = this.multiclass && ms[3] ? ms[3].getAsFloat32Array() : null;
+              const NG = GW * GH, NM = sw * sh;
+              gCov.fill(0); gCnt.fill(0);
+              for (let y = 0; y < sh; y++) {
+                const gy = Math.min(GH - 1, ((mroi.y + (y + 0.5) / sh * mroi.h) * GH) | 0) * GW;
+                for (let x = 0; x < sw; x++) {
+                  const i = y * sw + x;
+                  const c = gy + Math.min(GW - 1, ((mroi.x + (x + 0.5) / sw * mroi.w) * GW) | 0);
+                  cellOf2[i] = c; gCov[c] += pArr[i]; gCnt[c]++;
+                }
+              }
+              for (let c = 0; c < NG; c++) gDist[c] = (!nobody && gCnt[c] && gCov[c] / gCnt[c] > 0.1) ? 0 : 1e9;
+              for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) { const c = y * GW + x; let d = gDist[c]; if (!d) continue;
+                if (x > 0) d = Math.min(d, gDist[c - 1] + 1); if (y > 0) d = Math.min(d, gDist[c - GW] + 1); gDist[c] = d; }
+              for (let y = GH - 1; y >= 0; y--) for (let x = GW - 1; x >= 0; x--) { const c = y * GW + x; let d = gDist[c]; if (!d) continue;
+                if (x < GW - 1) d = Math.min(d, gDist[c + 1] + 1); if (y < GH - 1) d = Math.min(d, gDist[c + GW] + 1); gDist[c] = d; }
+              for (let c = 0; c < NG; c++) {
+                const L = gd[c * 4] * 0.3 + gd[c * 4 + 1] * 0.59 + gd[c * 4 + 2] * 0.11;
+                gStill[c] = Math.abs(L - gLum[c]) < 6 ? Math.min(255, gStill[c] + 1) : 0;
+                gLum[c] = L;
+                if (gDist[c] >= 8 && gStill[c] >= 5) {
+                  const k3 = c * 3, al = seen[c] ? 0.05 : 1;
+                  plate[k3] += (gd[c * 4] - plate[k3]) * al; plate[k3 + 1] += (gd[c * 4 + 1] - plate[k3 + 1]) * al; plate[k3 + 2] += (gd[c * 4 + 2] - plate[k3 + 2]) * al;
+                  if (seen[c] < 1000) seen[c]++;
+                }
+              }
+              for (let i = 0; i < NM; i++) eDist[i] = pArr[i] > 0.5 ? 1e9 : 0;
+              for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) { const i = y * sw + x; let d = eDist[i]; if (!d) continue;
+                if (x > 0) d = Math.min(d, eDist[i - 1] + 1); if (y > 0) d = Math.min(d, eDist[i - sw] + 1); eDist[i] = d; }
+              for (let y = sh - 1; y >= 0; y--) for (let x = sw - 1; x >= 0; x--) { const i = y * sw + x; let d = eDist[i]; if (!d) continue;
+                if (x < sw - 1) d = Math.min(d, eDist[i + 1] + 1); if (y < sh - 1) d = Math.min(d, eDist[i + sw] + 1); eDist[i] = d; }
+              for (let i = 0; i < NM; i++) {
+                const p = pArr[i];
+                if (p < 0.05 || eDist[i] > 10) continue;
+                const c = cellOf2[i];
+                if (seen[c] < 15) continue;
+                if (faceC2 && faceC2[i] > 0.4) continue;
+                if (skinC && skinC[i] > 0.6) continue;
+                if (hairConf && hairConf[i] > 0.4) continue; // never trim hair (2 Dec)
+                if (acAt(i) > 0) continue; // never trim verified headphones / hat (v2.3)
+                if (p5T && p5T[i] > 0.3 && acCell(i) >= 0) continue; // nor what the model sees as headphones / hat this frame, around your head only
+                const k3 = c * 3, dr = gd[c * 4] - plate[k3], dg = gd[c * 4 + 1] - plate[k3 + 1], db = gd[c * 4 + 2] - plate[k3 + 2];
+                pArr[i] = p * sstep(14, 32, Math.sqrt(dr * dr + dg * dg + db * db));
+              }
             }
-            const moving = Math.max(sstep(.025, .09, body ? big / body : 0),
-              sstep(.0012, .006, Math.max(Math.abs(vel[0]) * 0.5, Math.abs(vel[1]), Math.abs(vel[2])) * 33));
-            // Sitting still: the outline changes slowly and evenly (detector wobble is averaged away, so no bits of room
-            // pop in and out). Moving: it follows straight away, so there is no gap.
-            for (let i = 0; i < mask.length; i++) {
-              const pers = this.multiclass ? 1 - bgConf[i] : bgConf[i];
-              const mx = Math.min(MW - 1, Math.floor((mroi.x + ((i % sw) + 0.5) / sw * mroi.w) * MW));
-              const my = Math.min(MH - 1, Math.floor((mroi.y + (Math.floor(i / sw) + 0.5) / sh * mroi.h) * MH));
-              const k = havePrev ? .28 + .7 * Math.max(moving, motMap[my * MW + mx]) : 1;
-              const v = prev[i] + (pers - prev[i]) * k;
-              prev[i] = v;
-              mask[i] = v * 255;
+          }
+          // Room evidence (clean plate)
+          {
+            // background memory (clean plate) as evidence of room; never on skin, face or hair
+            pzRoom.fill(0);
+            if (plateGd) {
+              const skA = this.multiclass && ms[2] ? ms[2].getAsFloat32Array() : null;
+              const fcA = this.multiclass && ms[3] ? ms[3].getAsFloat32Array() : null;
+              for (let i = 0; i < sw * sh; i++) {
+                const c2 = cellOf2[i];
+                if (seen[c2] < 15) continue;
+                if ((skA && skA[i] > 0.5) || (fcA && fcA[i] > 0.3) || (hairConf && hairConf[i] > 0.3) || acAt(i) > 0) continue;
+                const k3 = c2 * 3, dr = plateGd[c2 * 4] - plate[k3], dg = plateGd[c2 * 4 + 1] - plate[k3 + 1], db = plateGd[c2 * 4 + 2] - plate[k3 + 2];
+                pzRoom[i] = 1 - sstep(10, 26, Math.sqrt(dr * dr + dg * dg + db * db));
+              }
             }
+            this.ffDbg = { mask, roi: mroi };
+          }
+          // v2.3: head-anchored accessory memory, per detection
+          {
+            const fcA = this.multiclass && ms[3] ? ms[3].getAsFloat32Array() : null;
+            const p5A = this.multiclass && ms[5] ? ms[5].getAsFloat32Array() : null;
+            acP.fill(0);
+            let nF = 0, sx = 0, sy = 0, x0 = 1e9, x1 = -1, y0 = 1e9, y1 = -1;
+            if (fcA && !nobody) for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) if (fcA[y * sw + x] > 0.5) { nF++; sx += x; sy += y; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+            if (nF >= 30) {
+              const raw = { cx: mroi.x + (sx / nF + 0.5) / sw * mroi.w, cy: mroi.y + (sy / nF + 0.5) / sh * mroi.h, fw: (x1 - x0 + 1) / sw * mroi.w, fh: (y1 - y0 + 1) / sh * mroi.h };
+              const pxw = sw / mroi.w, pxh = sh / mroi.h; // mask pixels per frame unit
+              if (!hd) hd = raw;
+              const dmv = Math.max(Math.abs(raw.cx - hd.cx) * pxw, Math.abs(raw.cy - hd.cy) * pxh), dsc = Math.abs(raw.fw - hd.fw) / hd.fw;
+              // still head (within the face detector's own wobble): hold the head position steady; moving: follow at once
+              hdStill = (dmv < 1.5 && dsc < 0.04) ? hdStill + 1 : 0;
+              const bl = hdStill >= 3 ? 0.1 : 1;
+              hd = { cx: hd.cx + (raw.cx - hd.cx) * bl, cy: hd.cy + (raw.cy - hd.cy) * bl, fw: hd.fw + (raw.fw - hd.fw) * bl, fh: hd.fh + (raw.fh - hd.fh) * bl };
+              hdSeen = t0;
+              const still = hdStill >= 3;
+              const cellPos = new Uint8Array(AN); let nEst = 0; // once-per-detection marker per cell
+              // learning only from new head positions (3 mask px from the last pose learned), never while still, so a still
+              // chair can never become part of you; established cells are capped at 0.75x the face area
+              const learnNow = !still && Math.max(Math.abs(hd.cx - lpx) * pxw, Math.abs(hd.cy - lpy) * pxh) > 3;
+              let nEstC = 0; for (let c = 0; c < AN; c++) nEstC += acEst[c];
+              const cap = 0.75 * (AG / 3.1) * (AG / 2.9);
+              for (let y = 0; y < sh; y++) {
+                const fyy = mroi.y + (y + 0.5) / sh * mroi.h, vv = (fyy - hd.cy) / hd.fh;
+                if (vv < -1.7 || vv >= 1.2) continue;
+                const cy2 = Math.floor((vv + 1.7) / 2.9 * AG) * AG;
+                for (let x = 0; x < sw; x++) {
+                  const fxx = mroi.x + (x + 0.5) / sw * mroi.w, uu = (fxx - hd.cx) / hd.fw;
+                  if (uu < -1.55 || uu >= 1.55) continue;
+                  const c = cy2 + Math.floor((uu + 1.55) / 3.1 * AG), i = y * sw + x;
+                  const pers = pArr[i], p5 = p5A ? p5A[i] : 0, room = pzRoom[i] > 0.6;
+                  if (room) { acConf[c] = 0; acAlpha[c] = 0; acObs[c] = 0; acVer[c] = 0; acEst[c] = 0; cellPos[c] = 2; continue; }
+                  const cand = p5 > 0.35 && pers > 0.65 && pzRoom[i] < 0.3 && (!fcA || fcA[i] < 0.3);
+                  if (cellPos[c] === 0) { // once per cell per detection
+                    cellPos[c] = 1;
+                    const was = acConf[c] > 0.8 && acObs[c] > 8 && acVer[c];
+                    if (!still && acObs[c]) { // moving head: re-check every learned cell; 5 clear misses = not yours
+                      if (p5 > 0.25 && pers > 0.5) acCon[c] = 0;
+                      else if (p5 < 0.1 && pers < 0.2 && ++acCon[c] >= 5) { acConf[c] = 0; acAlpha[c] = 0; acObs[c] = 0; acVer[c] = 0; acEst[c] = 0; acCon[c] = 0; }
+                    }
+                    if (cand && !learnNow) { /* still head: keep, do not learn */ }
+                    else if (cand) {
+                      if (!acObs[c]) { acPx[c] = hd.cx; acPy[c] = hd.cy; }
+                      acConf[c] += 0.2 * (1 - acConf[c]); if (acObs[c] < 255) acObs[c]++;
+                      if (!acVer[c] && Math.max(Math.abs(hd.cx - acPx[c]) * pxw, Math.abs(hd.cy - acPy[c]) * pxh) >= 3) acVer[c] = 1;
+                    } else {
+                      if (pers < 0.08 && !(was && still)) acConf[c] *= 0.9; // established + still head: no decay
+                    }
+                  }
+                  if (cand) acAlpha[c] = Math.max(acAlpha[c], pers);
+                  if (!acEst[c] && acConf[c] > 0.8 && acObs[c] > 8 && acVer[c] && nEstC < cap) { acEst[c] = 1; nEstC++; }
+                  if (acEst[c] && acConf[c] <= 0.8) acEst[c] = 0;
+                  const est = acEst[c] && acObs[c] > 8 && acVer[c];
+                  if (est) { acP[i] = acAlpha[c]; nEst++; }
+                }
+              }
+              this.acN = nEst; this.acCells = nEstC;
+              if (learnNow) { lpx = hd.cx; lpy = hd.cy; }
+            } else if (hd && t0 - hdSeen > 250) { hd = null; acConf.fill(0); acAlpha.fill(0); acObs.fill(0); acVer.fill(0); acEst.fill(0); acCon.fill(0); }
+          }
+          // SOLID SILHOUETTE (3 Dec, Jamie's design, with ChatGPT): one joined shape of you plus anything you wear.
+          // Inside is solid, outside is room; only the outline position is smoothed over time.
+          {
+            const N = sw * sh, CAP = 10;
+            const pR = soR; soR = { x: mroi.x, y: mroi.y, w: mroi.w, h: mroi.h };
+            // head as one object: face centre and size in camera coordinates
+            let hC = null; if (faceH && !nobody) { let n = 0, ax = 0, ay = 0; for (let i = 0; i < N; i++) if (faceH[i] > 0.5) { n++; ax += i % sw; ay += (i - (i % sw)) / sw; }
+              if (n > 30) hC = { x: mroi.x + (ax / n + 0.5) / sw * mroi.w, y: mroi.y + (ay / n + 0.5) / sh * mroi.h, sx: Math.sqrt(n) / sw * mroi.w, sy: Math.sqrt(n) / sh * mroi.h }; }
+            const pH = soH; soH = hC; let hMov = false, hk = 1;
+            if (hC && pH) { const dx = (hC.x - pH.x) / mroi.w * sw, dy = (hC.y - pH.y) / mroi.h * sh; hMov = Math.abs(dx) + Math.abs(dy) > 0.6; hk = Math.max(0.95, Math.min(1.05, 1 + (hC.sx / pH.sx - 1) * 0.8)); if (!hMov) { hC.x = pH.x; hC.y = pH.y; hk = 1; hC.sx = pH.sx; hC.sy = pH.sy; } else { hC.sx = pH.sx * hk; hC.sy = pH.sy * hk; } }
+            for (let y = 0; y < sh; y++) { const my = Math.min(MH - 1, Math.floor((mroi.y + (y + 0.5) / sh * mroi.h) * MH)) * MW;
+              for (let x = 0; x < sw; x++) { const mx = Math.min(MW - 1, Math.floor((mroi.x + (x + 0.5) / sw * mroi.w) * MW)); soM[y * sw + x] = motMap[my + mx] > 0.3 ? 1 : 0; } }
+            // 1. connected hysteresis: pieces start only from sure pixels (over 0.6, over 0.75 on learned room) and grow through likely ones
+            // (over 0.3 / 0.45 where it was you last time), so a moving arm joins at once
+            soL.fill(0); let qh = 0, qt = 0;
+            for (let i = 0; i < N; i++) { const p = nobody ? 0 : (plateGd ? Math.max(pArr[i], acP[i]) : pArr[i]); /* lightest levels: no room memory to check the headphone memory against */ const ch = pzRoom[i] > 0.6; const seed = p > (ch ? 0.75 : 0.6); soB[i] = (seed || (havePrev && prev[i] > 0.5 && p > (ch ? 0.45 : 0.3))) ? 1 : 0; if (seed) { soL[i] = 1; soQ[qt++] = i; } }
+            while (qh < qt) { const q = soQ[qh++]; const x = q % sw, y = (q - x) / sw;
+              if (x > 0 && soB[q - 1] && !soL[q - 1]) { soL[q - 1] = 1; soQ[qt++] = q - 1; } if (x < sw - 1 && soB[q + 1] && !soL[q + 1]) { soL[q + 1] = 1; soQ[qt++] = q + 1; }
+              if (y > 0 && soB[q - sw] && !soL[q - sw]) { soL[q - sw] = 1; soQ[qt++] = q - sw; } if (y < sh - 1 && soB[q + sw] && !soL[q + sw]) { soL[q + sw] = 1; soQ[qt++] = q + sw; } }
+            for (let i = 0; i < N; i++) soB[i] = soL[i];
+            // 2. pieces: keep the biggest and any piece at least 12% of it
+            soL.fill(0); let nl = 0; const sizes = [0];
+            for (let s0 = 0; s0 < N; s0++) { if (!soB[s0] || soL[s0]) continue; nl++; qh = 0; qt = 0; soQ[qt++] = s0; soL[s0] = nl;
+              while (qh < qt) { const q = soQ[qh++]; const x = q % sw, y = (q - x) / sw;
+                if (x > 0 && soB[q - 1] && !soL[q - 1]) { soL[q - 1] = nl; soQ[qt++] = q - 1; } if (x < sw - 1 && soB[q + 1] && !soL[q + 1]) { soL[q + 1] = nl; soQ[qt++] = q + 1; }
+                if (y > 0 && soB[q - sw] && !soL[q - sw]) { soL[q - sw] = nl; soQ[qt++] = q - sw; } if (y < sh - 1 && soB[q + sw] && !soL[q + sw]) { soL[q + sw] = nl; soQ[qt++] = q + sw; } }
+              sizes.push(qt); }
+            let big = 0; for (let l = 1; l <= nl; l++) big = Math.max(big, sizes[l]);
+            let area = 0; for (let i = 0; i < N; i++) { if (soB[i] && sizes[soL[i]] < big * 0.12) soB[i] = 0; if (soB[i]) area++; }
+            // chamfer distance: soO = distance to you (outside), soD = distance to room (inside)
+            const cham = (D, inside) => { for (let i = 0; i < N; i++) D[i] = (soB[i] === inside) ? CAP : 0;
+              for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) { const i = y * sw + x; let d = D[i]; if (!d) continue;
+                if (x > 0) d = Math.min(d, D[i - 1] + 1); if (y > 0) { d = Math.min(d, D[i - sw] + 1); if (x > 0) d = Math.min(d, D[i - sw - 1] + 1.414); if (x < sw - 1) d = Math.min(d, D[i - sw + 1] + 1.414); } D[i] = d; }
+              for (let y = sh - 1; y >= 0; y--) for (let x = sw - 1; x >= 0; x--) { const i = y * sw + x; let d = D[i]; if (!d) continue;
+                if (x < sw - 1) d = Math.min(d, D[i + 1] + 1); if (y < sh - 1) { d = Math.min(d, D[i + sw] + 1); if (x < sw - 1) d = Math.min(d, D[i + sw + 1] + 1.414); if (x > 0) d = Math.min(d, D[i + sw - 1] + 1.414); } D[i] = d; } };
+            // 3. holes: room not reachable from the crop border. Tiny ones (16 mask pixels or less) are filled; small ones (under 4% of
+            // you) only where the model on average thinks they are you (over 0.3; over 0.45 if the hole was already open last detection,
+            // so it does not flicker). Room seen through the headband, between fingers or by your arm stays room. On the lightest levels
+            // (no room memory) small holes are filled as before: measured, opening them there without room evidence added flicker.
+            soL.fill(0); qh = 0; qt = 0;
+            const seedR = (q) => { if (!soB[q] && !soL[q]) { soL[q] = 1; soQ[qt++] = q; } };
+            for (let x = 0; x < sw; x++) { seedR(x); seedR((sh - 1) * sw + x); } for (let y = 0; y < sh; y++) { seedR(y * sw); seedR(y * sw + sw - 1); }
+            while (qh < qt) { const q = soQ[qh++]; const x = q % sw, y = (q - x) / sw; if (x > 0) seedR(q - 1); if (x < sw - 1) seedR(q + 1); if (y > 0) seedR(q - sw); if (y < sh - 1) seedR(q + sw); }
+            for (let s0 = 0; s0 < N; s0++) { if (soB[s0] || soL[s0]) continue; qh = 0; qt = 0; soQ[qt++] = s0; soL[s0] = 2; let ps = 0, pv = 0;
+              while (qh < qt) { const q = soQ[qh++]; ps += Math.max(pArr[q], acP[q]); pv += havePrev ? prevS[q] : 1; const x = q % sw, y = (q - x) / sw;
+                if (x > 0 && !soB[q - 1] && !soL[q - 1]) { soL[q - 1] = 2; soQ[qt++] = q - 1; } if (x < sw - 1 && !soB[q + 1] && !soL[q + 1]) { soL[q + 1] = 2; soQ[qt++] = q + 1; }
+                if (y > 0 && !soB[q - sw] && !soL[q - sw]) { soL[q - sw] = 2; soQ[qt++] = q - sw; } if (y < sh - 1 && !soB[q + sw] && !soL[q + sw]) { soL[q + sw] = 2; soQ[qt++] = q + sw; } }
+              const open = pv / qt < 0.5, mp = ps / qt;
+              if (qt <= 16 || (qt < area * 0.04 && (!plateGd || mp > (open ? 0.45 : 0.3)))) for (let j = 0; j < qt; j++) soB[soQ[j]] = 1; }
+            prevS.set(soB);
+            soP2.set(soP);
+            // 4. outline position (signed distance), smoothed only at the edge; inside solid, outside room
+            cham(soD, 1); cham(soO, 0);
+            for (let i = 0; i < N; i++) {
+              const dC = soB[i] ? soD[i] - 0.5 : 0.5 - soO[i];
+              let dS = dC;
+              if (havePrev && pR && !nobody) {
+                const fx = mroi.x + ((i % sw) + 0.5) / sw * mroi.w, fy = mroi.y + (Math.floor(i / sw) + 0.5) / sh * mroi.h;
+                let px = fx, py = fy, sc = pR.w / mroi.w;
+                if (hC && pH) { const rr = Math.hypot((fx - hC.x) / hC.sx, (fy - hC.y) / hC.sy), t = Math.max(0, Math.min(1, (rr - 1.6) / 0.8)), wH = 1 - t * t * (3 - 2 * t);
+                  px = fx + ((pH.x + (fx - hC.x) / hk) - fx) * wH; py = fy + ((pH.y + (fy - hC.y) / hk) - fy) * wH; sc *= 1 + (hk - 1) * wH; }
+                const ox = (px - pR.x) / pR.w * sw - 0.5, oy = (py - pR.y) / pR.h * sh - 0.5;
+                if (ox >= 0 && oy >= 0 && ox <= sw - 1 && oy <= sh - 1) { const x0 = ox | 0, y0 = oy | 0, ax = ox - x0, ay = oy - y0, q = y0 * sw + x0, x1 = x0 < sw - 1 ? 1 : 0, y1 = y0 < sh - 1 ? sw : 0;
+                  const dW = ((soP2[q] * (1 - ax) + soP2[q + x1] * ax) * (1 - ay) + (soP2[q + y1] * (1 - ax) + soP2[q + y1 + x1] * ax) * ay) * sc;
+                  const res = dC - dW, k = Math.abs(res) > 2 ? 0.8 : (hMov || soM[i] ? 0.35 : 0.15);
+                  const hist = Math.max(dC - 1.5, Math.min(dC + 1.5, dW)); dS = hist + (dC - hist) * k; }
+              }
+              soP[i] = dS;
+              // 3 Dec (.11): the outline sits on the silhouette itself, no outward margin (the margin kept a ring of real room
+              // round you: the "halo"), with a soft step 1 mask pixel either side. The basic model (Intel / software graphics)
+              // keeps the old half-pixel margin and wider step: its outline is noisier, and without them it flickered 35% more.
+              const tt = Math.max(0, Math.min(1, this.multiclass ? (dS + 1) / 2 : (dS + 2) / 3)), v = tt * tt * (3 - 2 * tt);
+              prev[i] = v; mask[i] = v * 255;
+            }
+          }
             havePrev = true;
           });
           // Crop box and slide used for this frame's mask (the mask still belongs to the box it was made in).
@@ -1541,9 +2532,9 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
           if (segNow && !studio) { track(t0); segAt = t0; }
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, tVid);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
+          if (pre) pre(); else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
           gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-          gl.viewport(0, 0, gw, gh);
+          gl.viewport(0, 0, aw, ah);
           gl.useProgram(pG);
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
           gl.activeTexture(gl.TEXTURE3);
@@ -1568,18 +2559,13 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
               gl.uniform1i(uSrc, 5);
               gl.uniform2f(uDir, 0, st / bh);
               gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-              if (n === 0) {
-                // Keep the lightly blurred room (after the fine round) as the local room colour.
-                gl.bindFramebuffer(gl.FRAMEBUFFER, fbC);
-                gl.uniform1i(uSrc, 4);
-                gl.uniform2f(uDir, 0, 0);
-                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-              }
             });
           }
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
           gl.viewport(0, 0, w, hh);
           gl.useProgram(pr);
+          zCur += ((opts && opts.look ? 1 + 0.4 * S.lookZoom : 1) - zCur) * 0.08;
+          gl.uniform1f(uZm, zCur);
           gl.activeTexture(gl.TEXTURE3);
           gl.bindTexture(gl.TEXTURE_2D, tAlp);
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -1587,11 +2573,16 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
           // step back up after five quick windows. One second between changes.
           const cost = performance.now() - t0;
           slowRun = cost > 60 ? slowRun + 1 : 0;
+          Blur.drawn = (Blur.drawn || 0) + 1; // frames drawn, for Connection details
+          Blur.ms = Blur.ms == null ? cost : Blur.ms * 0.9 + cost * 0.1; Blur.lvl = tier; Blur.cpuNow = !!this.cpu; Blur.levels = TIERS.length;
+          // Hand this exact frame to the meeting (canvas captureStream(fps) sent only 3 of 10 drawn frames on Intel UHD).
+          if (out._t) out._t.requestFrame();
           winCost += cost; winN++;
           const now = performance.now();
           if (this.fixedTier != null) { if (tier !== this.fixedTier) setTier(this.fixedTier); } else if (slowRun >= 4 && now - lastTierChange > 1000) { setTier(tier + 1); slowRun = 0; winCost = winN = 0; }
           if (winN >= 30 && this.fixedTier == null) {
             const avg = winCost / winN;
+            Blur.stats = { ms: Math.round(avg), tier, cpu: !!this.cpu, at: Date.now() };
             winCost = winN = 0;
             if (avg > 30) { badWins++; goodWins = 0; } else if (avg < 14) { goodWins++; badWins = 0; } else { goodWins = badWins = 0; }
             if (now - lastTierChange > 1000) {
@@ -1607,14 +2598,15 @@ float e=(1.-a)*a*4.;vec3 f=mix(c,b,(bb>.5?.12:.03)*e);gl_FragColor=vec4(mix(b,f,
       };
       // Keeps drawing when the tab is in the background, so the class never sees a frozen picture.
       this.loopOff = frameLoop(video, frame, () => this.video === video);
-      const t = out.captureStream(fps).getVideoTracks()[0];
+      let t = out.captureStream(0).getVideoTracks()[0];
+    if (t && typeof t.requestFrame === 'function') { out._t = t; t.requestFrame(); } else { if (t) t.stop(); t = out.captureStream(fps).getVideoTracks()[0]; }
       t.contentHint = 'motion';
       this.track = t;
       return t;
     } catch (e) {
       console.warn(e);
       this.stop();
-      toast(T('js_backgroundeffectsarenot'));
+      this.failed = true; // 3 Dec (privacy): buildCam never sends this plain camera in a meeting
       return raw;
     }
   },
@@ -1683,11 +2675,14 @@ function lookSliders() {
   return [one('lookBright', 'sun', T('js_brightness'), T('js_darker'), T('js_brighter')), one('lookZoom', 'search', T('js_zoom'), T('js_fullview'), T('js_close'))];
 }
 
-async function setBackground(mode) {
+// save = false: a change made automatically for this meeting only (the person's own choice stays for next time).
+async function setBackground(mode, save = true) {
   S.bg = mode;
   S.blur = mode === 'blur';
-  lsSet('bg', mode);
-  lsSet('blur', S.blur ? '1' : '0');
+  if (save) {
+    lsSet('bg', mode);
+    lsSet('blur', S.blur ? '1' : '0');
+  }
   if (S.room) renderBar();
   await rebuildCam();
   if (S.room) renderBar();
@@ -1892,17 +2887,38 @@ const Backgrounds = {
     this.el.addEventListener('keydown', (e) => e.key === 'Escape' && this.close());
     document.body.append(this.el);
     this.render();
+    // Load the person cut-out model while the picker is open, so the first pick is quick (2 Dec).
+    if (S.camOn && !FxSafe.off) Blur.loadSegmenter().catch(() => {});
   },
   close() {
     if (this.el) this.el.remove();
     this.el = null;
   },
+  // Highlight the chosen tile, and spin on the one being applied, without redrawing the grid (2 Dec).
+  mark(mode) {
+    if (!this.sheet) return;
+    this.sheet.querySelectorAll('.lm-bg-tile[data-mode]').forEach((b) => {
+      const m = b.dataset.mode;
+      b.classList.toggle('on', m === mode);
+      b.setAttribute('aria-pressed', m === mode ? 'true' : 'false');
+      b.classList.toggle('busy', m === this.pending);
+    });
+  },
   render() {
     if (!this.el) return;
     const tile = (mode, label, thumb) => h('button', {
-      class: 'lm-bg-tile' + (S.bg === mode ? ' on' : ''), 'aria-pressed': S.bg === mode ? 'true' : 'false',
-      onclick: async () => { await setBackground(mode); this.render(); },
-    }, thumb, h('span', {}, label));
+        class: 'lm-bg-tile' + (S.bg === mode ? ' on' : '') + (this.pending === mode ? ' busy' : ''), 'aria-pressed': S.bg === mode ? 'true' : 'false', 'data-mode': mode,
+        // 2 Dec: show the choice straight away (with a spinner while it is applied). It used to light up only after the
+        // camera had been rebuilt, a few seconds the first time, so people clicked again and again.
+        onclick: async () => {
+          this.pending = mode;
+          this.mark(mode);
+          await setBackground(mode);
+          if (this.pending === mode) { this.pending = null; this.mark(S.bg); }
+        },
+        // Start fetching a picture as soon as the pointer is over it.
+        onpointerenter: () => { if (mode !== 'none' && mode !== 'blur' && mode !== 'custom') this.image(mode).catch(() => {}); },
+      }, thumb, h('span', {}, label));
     const pic = (src) => { const c = h('canvas', { width: 160, height: 90 }); const x = c.getContext('2d'); if (src) { const sc = Math.max(160 / src.width, 90 / src.height); x.drawImage(src, (160 - src.width * sc) / 2, (90 - src.height * sc) / 2, src.width * sc, src.height * sc); } return c; };
     const custom = lsGet('bgimg') || this.custom;
     let customThumb = h('div', { class: 'lm-bg-icon' }, icon('plus'));
@@ -1936,6 +2952,14 @@ async function setSmooth(on) {
 // WebGL edge-preserving filter: a bilateral blur applied only to skin tones, blended softly with the
 // original, plus a gentle lift of shadows. Eyes, hair, lips and the background stay sharp.
 // Runs on the GPU at the camera's own resolution and frame rate (1080p for trainers).
+// Smooth skin's shader (shared by Smooth.wrap and the merged pass inside Blur).
+const SMOOTH_FS = `precision mediump float;varying vec2 uv;uniform sampler2D t;uniform vec2 px;
+float skin(vec3 c){float y=dot(c,vec3(.299,.587,.114));float cb=.5+dot(c,vec3(-.1687,-.3313,.5));float cr=.5+dot(c,vec3(.5,-.4187,-.0813));
+return smoothstep(.27,.33,cb)*(1.-smoothstep(.50,.56,cb))*smoothstep(.50,.53,cr)*(1.-smoothstep(.68,.72,cr))*smoothstep(.08,.18,y);}
+void main(){vec3 c=texture2D(t,uv).rgb;if(skin(c)<.005){gl_FragColor=vec4(pow(c,vec3(.97)),1.);return;}vec3 acc=c;float ws=1.;
+for(int i=-3;i<=3;i++){for(int j=-3;j<=3;j++){if(i==0&&j==0)continue;vec2 o=vec2(float(i),float(j))*px*1.6;vec3 s=texture2D(t,uv+o).rgb;
+vec3 d=s-c;float w=exp(-dot(d,d)*90.)*exp(-float(i*i+j*j)*.08);acc+=s*w;ws+=w;}}
+vec3 sm=acc/ws;float m=skin(c)*.75;vec3 o=mix(c,sm,m);o=o+(1.-o)*.035*m;o=pow(o,vec3(.97));gl_FragColor=vec4(o,1.);}`;
 const Smooth = {
   ok: true, video: null, raf: null, gl: null,
   wrap(raw) {
@@ -1956,13 +2980,7 @@ const Smooth = {
         FxSafe.fail('smooth', 'graphics reset');
       });
       const vs = 'attribute vec2 p;varying vec2 uv;void main(){uv=vec2(p.x*.5+.5,.5-p.y*.5);gl_Position=vec4(p,0.,1.);}';
-      const fs = `precision mediump float;varying vec2 uv;uniform sampler2D t;uniform vec2 px;
-float skin(vec3 c){float y=dot(c,vec3(.299,.587,.114));float cb=.5+dot(c,vec3(-.1687,-.3313,.5));float cr=.5+dot(c,vec3(.5,-.4187,-.0813));
-return smoothstep(.27,.33,cb)*(1.-smoothstep(.50,.56,cb))*smoothstep(.50,.53,cr)*(1.-smoothstep(.68,.72,cr))*smoothstep(.08,.18,y);}
-void main(){vec3 c=texture2D(t,uv).rgb;vec3 acc=c;float ws=1.;
-for(int i=-3;i<=3;i++){for(int j=-3;j<=3;j++){if(i==0&&j==0)continue;vec2 o=vec2(float(i),float(j))*px*1.6;vec3 s=texture2D(t,uv+o).rgb;
-vec3 d=s-c;float w=exp(-dot(d,d)*90.)*exp(-float(i*i+j*j)*.08);acc+=s*w;ws+=w;}}
-vec3 sm=acc/ws;float m=skin(c)*.75;vec3 o=mix(c,sm,m);o=o+(1.-o)*.035*m;o=pow(o,vec3(.97));gl_FragColor=vec4(o,1.);}`;
+      const fs = SMOOTH_FS;
       const sh = (type, src) => { const x = gl.createShader(type); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(x)); return x; };
       const pr = gl.createProgram();
       gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs));
@@ -1993,8 +3011,9 @@ vec3 sm=acc/ws;float m=skin(c)*.75;vec3 o=mix(c,sm,m);o=o+(1.-o)*.035*m;o=pow(o,
           }
         } catch (err) { return FxSafe.fail('smooth', err && err.message); }
       };
-      this.loopOff = frameLoop(video, draw, () => this.video === video);
-      const out = cv.captureStream(fps).getVideoTracks()[0];
+      this.loopOff = frameLoop(video, () => { draw(); if (cv._t) cv._t.requestFrame(); }, () => this.video === video); // hand each drawn frame on (26 Nov)
+      let out = cv.captureStream(0).getVideoTracks()[0];
+    if (out && typeof out.requestFrame === 'function') { cv._t = out; out.requestFrame(); } else { if (out) out.stop(); out = cv.captureStream(fps).getVideoTracks()[0]; }
       out.contentHint = 'motion';
       this.track = out;
       this.ok = true;
@@ -2021,6 +3040,7 @@ async function setNoiseSuppression(on) {
   S.noiseSuppression = on;
   lsSet('ns', on ? '1' : '0');
   if (S.mic) await S.mic.applyConstraints({ noiseSuppression: on, echoCancellation: true, autoGainControl: true }).catch(() => {});
+  Denoise.apply();
 }
 
 // ------------------------------------------------------------------ speaking detection
@@ -2031,7 +3051,7 @@ function watchSpeaking(track, cid) {
   try {
     const src = audioCtx.createMediaStreamSource(new MediaStream([track]));
     const an = audioCtx.createAnalyser();
-    an.fftSize = 512;
+    an.fftSize = 1024;
     src.connect(an);
     analysers.set(cid, { an, buf: new Uint8Array(an.fftSize), track });
   } catch (e) { /* ignore */ }
@@ -2048,7 +3068,10 @@ setInterval(() => {
     for (const v of a.buf) sum += (v - 128) * (v - 128);
     const level = Math.sqrt(sum / a.buf.length);
     const isMe = cid === S.cid;
-    const speaking = level > 6 && (!isMe || S.micOn);
+    // Fast to light up, held 0.7 s after the last sound, so the ring doesn't flash between words.
+    a.lvl = Math.max(level, (a.lvl || 0) * 0.6);
+    if (a.lvl > 6) a.until = Date.now() + 700;
+    const speaking = (a.until || 0) > Date.now() && (!isMe || S.micOn);
     if (speaking) S.lastSpoke.set(cid, Date.now());
     if (!!S.speaking.get(cid) !== speaking) {
       S.speaking.set(cid, speaking);
@@ -2059,7 +3082,7 @@ setInterval(() => {
     document.querySelectorAll('.lm-tile').forEach((t) => t.classList.toggle('speaking', !!S.speaking.get(t.dataset.cid)));
     if (S.view === 'speaker') renderStage();
   }
-}, 200);
+}, 100);
 
 // ------------------------------------------------------------------ layout & subscriptions
 function videoAllowedFor(p) {
@@ -2122,6 +3145,8 @@ function layout() {
     // Tab in the background: keep every video running on its smallest layer (no stall when you come back, and
     // almost no data), then switch straight back to full quality when the tab is visible again.
     if (S.hidden) for (const k of want.keys()) want.set(k, 'q');
+    // Unsteady connection: cap what this person receives (Net.adapt).
+    if (Net.cap) for (const [k, r] of want) if ((r === 'f') || (r === 'h' && Net.cap === 'q')) want.set(k, Net.cap);
   }
   return { stage, big, tiles, want, screenOwner };
 }
@@ -2149,13 +3174,17 @@ async function reconcile() {
         if (p.cid === S.cid || !p.sid || !p.tr) continue;
         if (p.tr.a) desired.set(`${p.sid}/a`, { sid: p.sid, name: 'a', cid: p.cid, kind: 'audio' });
         if (p.tr.s) desired.set(`${p.sid}/s`, { sid: p.sid, name: 's', cid: p.cid, kind: 'screen' });
+        if (p.tr.s === 'sa') desired.set(`${p.sid}/sa`, { sid: p.sid, name: 'sa', cid: p.cid, kind: 'screenaudio' });
         if (L.want.has(p.cid)) desired.set(`${p.sid}/v`, { sid: p.sid, name: 'v', cid: p.cid, kind: 'video', rid: p.tr.sim ? L.want.get(p.cid) : null });
       }
       const remove = [...S.pulls].filter(([k]) => !desired.has(k));
       const add = [...desired].filter(([k]) => !S.pulls.has(k));
       const relayer = [...desired].filter(([k, d]) => S.pulls.has(k) && d.rid && S.pulls.get(k).rid !== d.rid);
       if (remove.length) {
-        remove.forEach(([k]) => S.pulls.delete(k));
+        remove.forEach(([k, v]) => {
+          S.pulls.delete(k);
+          if (v.kind === 'screenaudio') { detachScreenAudio(v.cid); if (S.musicMids) S.musicMids.delete(v.mid); }
+        });
         await closeTransceivers(remove.map(([, v]) => v.tr).filter(Boolean));
         if (stale()) return;
       }
@@ -2166,6 +3195,7 @@ async function reconcile() {
           if (!res[i]) return;
           S.pulls.set(k, { ...v, ...res[i] });
           if (v.kind === 'audio') attachAudio(v.cid, res[i].track);
+          if (v.kind === 'screenaudio') attachScreenAudio(v.cid, res[i].track);
         });
       }
       for (const [k, d] of relayer) {
@@ -2192,7 +3222,7 @@ const audioEls = new Map();
 function attachAudio(cid, track) {
   let el = audioEls.get(cid);
   if (!el) {
-    el = h('audio', { autoplay: true });
+    el = h('audio', { autoplay: true }); if (S.spkId && el.setSinkId) el.setSinkId(S.spkId).catch(() => {});
     $('#lm-audio').append(el);
     audioEls.set(cid, el);
   }
@@ -2201,6 +3231,27 @@ function attachAudio(cid, track) {
   el.play().catch(() => {});
   watchSpeaking(track, cid);
   Recorder.addAudio(track);
+}
+// Sound from someone's screen share: its own player, always at full volume (translation never turns it down) and
+// not counted as speaking.
+const screenAudioEls = new Map();
+function attachScreenAudio(cid, track) {
+  let el = screenAudioEls.get(cid);
+  if (!el) {
+    el = h('audio', { autoplay: true }); if (S.spkId && el.setSinkId) el.setSinkId(S.spkId).catch(() => {});
+    $('#lm-audio').append(el);
+    screenAudioEls.set(cid, el);
+  }
+  el.srcObject = new MediaStream([track]);
+  el.play().catch(() => {});
+  Recorder.addAudio(track);
+}
+function detachScreenAudio(cid) {
+  const el = screenAudioEls.get(cid);
+  if (!el) return;
+  el.srcObject = null;
+  el.remove();
+  screenAudioEls.delete(cid);
 }
 function gcAudio() {
   for (const [cid, el] of audioEls) {
@@ -2211,6 +3262,10 @@ function gcAudio() {
       audioEls.delete(cid);
       analysers.delete(cid);
     }
+  }
+  for (const cid of [...screenAudioEls.keys()]) {
+    const p = S.participants.get(cid);
+    if (!p || p.room !== S.room.key) detachScreenAudio(cid);
   }
 }
 
@@ -2259,6 +3314,62 @@ function tileEl(p, kind = 'video') {
   return t.el;
 }
 
+// Columns that give the largest 16:9 tiles for the grid's real shape: on an upright phone two people stack, on a laptop they sit side by side.
+function setGridCols(grid, n) {
+  grid = grid || $('#lm-grid');
+  if (!grid) return;
+  n = n == null ? grid.children.length : n;
+  let cols = n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : n <= 16 ? 4 : 5;
+  const r = grid.getBoundingClientRect();
+  let best = 0;
+  if (n >= 1 && r.width > 0 && r.height > 0) {
+    for (let c = 1; c <= Math.min(n, 5); c++) {
+      const rows = Math.ceil(n / c);
+      const tw = Math.min((r.width - (c - 1) * 10) / c, ((r.height - (rows - 1) * 10) / rows) * 16 / 9);
+      if (tw > best + 0.5) { best = tw; cols = c; }
+    }
+  }
+  grid.style.setProperty('--cols', cols);
+  // 2 Dec: tiles keep the camera's 16:9 shape and the grid is centred, like Google Meet. Before, each tile stretched to
+  // fill its cell and the picture was cropped to fit (alone on a wide screen, a third of your height was cut off).
+  if (best > 40) {
+    grid.style.setProperty('--tile-w', Math.floor(best) + 'px');
+    grid.style.setProperty('--tile-h', Math.floor(best * 9 / 16) + 'px');
+    grid.classList.add('fit169');
+  } else grid.classList.remove('fit169');
+  // Also when the grid changes size without the window resizing (a side panel opens or closes).
+  if (!grid.__fitRo && window.ResizeObserver) {
+    let lastW = 0, lastH = 0;
+    grid.__fitRo = new ResizeObserver(([e]) => {
+      const { width, height } = e.contentRect;
+      if (Math.abs(width - lastW) < 1 && Math.abs(height - lastH) < 1) return;
+      lastW = width; lastH = height;
+      setGridCols(grid);
+    });
+    grid.__fitRo.observe(grid);
+  }
+}
+let gridColsTimer = null;
+window.addEventListener('resize', () => { clearTimeout(gridColsTimer); gridColsTimer = setTimeout(() => setGridCols(), 120); });
+
+// A bright two-note ding when someone else raises their hand.
+let handAc = null;
+function handSound() {
+  try {
+    const ac = handAc || (handAc = new (window.AudioContext || window.webkitAudioContext)());
+    if (ac.state === 'suspended') ac.resume();
+    const t0 = ac.currentTime + 0.02;
+    [[987.77, 0], [1318.51, 0.13]].forEach(([f, d]) => {
+      const o = ac.createOscillator(); const g = ac.createGain();
+      o.type = 'triangle'; o.frequency.value = f;
+      g.gain.setValueAtTime(0, t0 + d); g.gain.linearRampToValueAtTime(0.22, t0 + d + 0.015); g.gain.exponentialRampToValueAtTime(0.001, t0 + d + 0.5);
+      o.connect(g).connect(ac.destination); o.start(t0 + d); o.stop(t0 + d + 0.55);
+    });
+  } catch (e) { /* no audio */ }
+}
+
+// The stage the tiles were last laid out for (grid, or the small tiles beside a board or slides).
+let tileStage = null;
 function renderTiles() {
   if (!S.room) return;
   const L = layout();
@@ -2266,10 +3377,9 @@ function renderTiles() {
   const strip = $('#lm-strip');
   const mainList = L.stage === 'gallery' ? L.tiles : [];
   const stripList = L.stage === 'gallery' ? [] : L.tiles;
+  tileStage = L.stage;
   grid.replaceChildren(...mainList.map((p) => tileEl(p)));
-  const n = mainList.length;
-  const cols = n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : n <= 16 ? 4 : 5;
-  grid.style.setProperty('--cols', cols);
+  setGridCols(grid, mainList.length);
   const stripKids = stripList.map((p) => tileEl(p));
   if (L.screenOwner && L.stage !== 'screen') stripKids.unshift(tileEl(L.screenOwner, 'screen'));
   strip.replaceChildren(...stripKids);
@@ -2307,6 +3417,8 @@ function renderStage() {
   }
   if (L.stage !== 'slates') Slates.focus = null;
   if (L.stage !== 'wb' && L.stage !== 'pres' && L.stage !== 'slates') Board.unmount();
+  // Opening or closing your own board only calls renderStage: move the tiles (small beside the board, big when closed) and their video at once.
+  if (L.stage !== tileStage) { renderTiles(); Promise.resolve(reconcile()).catch(() => {}); }
 }
 
 function renderTop() {
@@ -2324,7 +3436,7 @@ function renderTop() {
       bo !== null ? h('span', { class: 'lm-chip warn', title: T('js_breakoutroomsclosein') }, `${Math.floor(bo / 60)}:${String(bo % 60).padStart(2, '0')}`) : '',
       S.locked ? h('span', { class: 'lm-chip', title: T('js_meetinglocked') }, icon('lock'), T('js_locked')) : '',
       S.rec.on ? h('span', { class: 'lm-chip rec' }, h('span', { class: 'dot' }), T('js_recording')) : '',
-      S.dataSaver ? h('span', { class: 'lm-chip' }, icon('feather'), T('js_datasaver')) : '',
+      S.dataSaver ? h('button', { class: 'lm-chip lm-chip-btn', title: T('js_datasaverchiptitle'), onclick: () => setDataSaver(false) }, icon('feather'), T('js_datasaverchip')) : '',
       h('span', { class: 'lm-net lv' + level, title: T('js_receivingkbpssendingkbpsmbthis', { rx: kbps, tx: Math.round(S.stats.txRate), mb: (S.stats.rx / 1048576).toFixed(1) }) },
         h('span', { class: 'bars' }, h('i'), h('i'), h('i')), `${kbps} kbps`),
       h('span', { id: 'lm-status' }, S.statusText || '')));
@@ -2413,8 +3525,10 @@ function renderBar() {
       h('div', { class: 'lm-split' },
         btn(S.micOn ? T('js_mute') : T('js_unmute'), S.micOn ? 'mic' : 'micOff', () => toggleMic(), { cls: S.micOn ? '' : 'off', pressed: !S.micOn }),
         pop(h('button', { class: 'lm-split-lang', title: T('js_microphoneoptions'), 'aria-label': T('js_microphoneoptions'), onclick: toggleOpen }, h('span', { class: 'chev' }, icon('next'))),
-          h('div', { class: 'lm-pop menu' }, check('mic', T('js_noisesuppression'), S.noiseSuppression, setNoiseSuppression)))),
-      btn(S.camOn ? T('js_stopvideo') : T('js_startvideo'), S.camOn ? 'cam' : 'camOff', () => toggleCam(), { cls: S.camOn ? '' : 'off', disabled: !camAllowed() && !S.camOn, title: camAllowed() ? T('js_camera') : T('js_camerasareoffinthisroomtosave') }),
+          h('div', { class: 'lm-pop menu' }, ...devMenu('mic'), ...devMenu('spk'), h('div', { class: 'lm-menu-head' }, T('js_sound')), check('mic', T('js_removebackgroundnoise'), S.noiseSuppression, setNoiseSuppression), h('div', { class: 'lm-menu-note' + (S.noiseSuppression && !/^on/.test(Denoise.status) ? ' warn' : '') }, T('js_ainoisefilter', Denoise.statusText()))))),
+      h('div', { class: 'lm-split' }, btn(S.camOn ? T('js_stopvideo') : T('js_startvideo'), S.camOn ? 'cam' : 'camOff', () => toggleCam(), { cls: S.camOn ? '' : 'off', disabled: !camAllowed() && !S.camOn, title: camAllowed() ? T('js_camera') : T('js_camerasareoffinthisroomtosave') }),
+        pop(h('button', { class: 'lm-split-lang', title: T('js_cameraoptions'), 'aria-label': T('js_cameraoptions'), onclick: toggleOpen }, h('span', { class: 'chev' }, icon('next'))),
+          h('div', { class: 'lm-pop menu' }, ...devMenu('cam')))),
       btn(S.screen ? T('js_stopshare') : T('js_share'), S.screen ? 'stop' : 'screen', toggleScreen, { cls: S.screen ? 'on' : '', disabled: !isMod() && !C.studentScreenShare && !pol().present })),
     h('div', { class: 'lm-group lm-fold' },
       h('div', { class: 'lm-split' + (S.bg === 'blur' ? ' on' : '') },
@@ -2422,8 +3536,8 @@ function renderBar() {
         pop(h('button', { class: 'lm-split-lang', title: T('js_blurstrength'), 'aria-label': T('js_blurstrength'), onclick: toggleOpen }, h('span', { class: 'chev' }, icon('next'))),
           h('div', { class: 'lm-pop menu' }, blurSlider()))),
       btn(T('js_background'), 'image', () => Backgrounds.open(), { cls: bgOn ? 'on' : '', title: bgOn ? (T('js_background2') + ' ') + bgLabel() : T('js_putapicturebehindyou') }),
-      btn(T('js_smoothskin'), 'sparkles', () => setSmooth(!S.smooth), { cls: S.smooth ? 'on' : '', pressed: !!S.smooth, title: T('js_agentletouchupofyourcamera') }),
-      h('div', { class: 'lm-split' + (S.look ? ' on' : '') },
+      HIDE_LOOKS ? '' : btn(T('js_smoothskin'), 'sparkles', () => setSmooth(!S.smooth), { cls: S.smooth ? 'on' : '', pressed: !!S.smooth, title: T('js_agentletouchupofyourcamera') }),
+      HIDE_LOOKS ? '' : h('div', { class: 'lm-split' + (S.look ? ' on' : '') },
         btn(T('js_studiolook'), 'sun', () => setLook(!S.look), { cls: S.look ? 'on' : '', pressed: !!S.look, title: T('js_abrighterpictureandaslightzoom') }),
         pop(h('button', { class: 'lm-split-lang', title: T('js_brightnessandzoom'), 'aria-label': T('js_brightnessandzoom'), onclick: toggleOpen }, h('span', { class: 'chev' }, icon('next'))),
           h('div', { class: 'lm-pop menu' }, ...lookSliders())))),
@@ -2464,22 +3578,29 @@ function renderBar() {
     h('div', { class: 'lm-group' },
       h('span', { class: 'lm-more' }, pop(btn(T('js_more'), 'more', toggleOpen),
         h('div', { class: 'lm-pop menu up-right' },
-          check('blur', T('js_blurbackground'), S.bg === 'blur', (on) => setBackground(on ? 'blur' : 'none')),
-          blurSlider(),
-          item('image', bgOn ? (T('js_background2') + ' ') + bgLabel() : T('js_backgroundpicture'), () => Backgrounds.open()),
-          check('sparkles', T('js_smoothskin'), S.smooth, setSmooth),
-          check('sun', T('js_studiolook'), S.look, setLook),
-          ...lookSliders(),
+          // 2 Dec: More is shown at every width. Items that are also on the bar on wide screens sit in .lm-more1, which
+          // only shows at 1500 px and below; before, More was hidden above 1500 px and Connection details
+          // could not be reached at all.
+          h('span', { class: 'lm-more1' },
+            check('blur', T('js_blurbackground'), S.bg === 'blur', (on) => setBackground(on ? 'blur' : 'none')),
+            blurSlider(),
+            item('image', bgOn ? (T('js_background2') + ' ') + bgLabel() : T('js_backgroundpicture'), () => Backgrounds.open()),
+            HIDE_LOOKS ? '' : check('sparkles', T('js_smoothskin'), S.smooth, setSmooth),
+            HIDE_LOOKS ? '' : check('sun', T('js_studiolook'), S.look, setLook),
+            ...(HIDE_LOOKS ? [] : lookSliders())),
           h('span', { class: 'lm-more2' },
             item('users', T('js_people'), () => { S.tab = 'people'; togglePanel(true); renderSide(); }),
             item('notes', T('js_notes'), () => { S.tab = 'notes'; togglePanel(true); renderSide(); }),
             item('question', 'Q&A', () => { S.tab = 'qa'; togglePanel(true); renderSide(); }),
             item('poll', T('js_polls'), () => { S.tab = 'polls'; togglePanel(true); renderSide(); }),
             isMod() ? item('door', T('js_breakoutrooms'), () => { S.tab = 'breakouts'; togglePanel(true); renderSide(); }) : ''),
-          item('pen', T('js_changemyname'), renameMe),
-          check('feather', T('js_datasaver'), S.dataSaver, setDataSaver),
-          isMod() ? item(Recorder.active ? 'stop' : 'rec', Recorder.active ? T('js_stoprecording') : T('js_startrecording'), () => Recorder.toggle(), Recorder.active ? 'danger' : '') : '',
-          isMod() ? item('x', T('js_endmeetingforeveryone'), endMeeting, 'danger') : ''))),
+          h('span', { class: 'lm-more1' },
+            item('pen', T('js_changemyname'), renameMe),
+            check('feather', T('js_datasaver'), S.dataSaver, setDataSaver)),
+          item('signal', T('js_connectiondetails'), () => Net.open()),
+          isMod() ? h('span', { class: 'lm-more1' },
+            item(Recorder.active ? 'stop' : 'rec', Recorder.active ? T('js_stoprecording') : T('js_startrecording'), () => Recorder.toggle(), Recorder.active ? 'danger' : ''),
+            item('x', T('js_endmeetingforeveryone'), endMeeting, 'danger')) : ''))),
       isMod() ? h('span', { class: 'lm-fold-end' }, btn(T('js_end'), 'x', endMeeting, { cls: 'end', title: T('js_endthemeetingforeveryone2') })) : '',
       btn(T('js_leave'), 'leave', leave, { cls: 'leave' })),
   );
@@ -2491,9 +3612,9 @@ document.addEventListener('click', (e) => {
   if (!e.target.closest('.lm-pop-wrap')) closePops();
 });
 
-function setDataSaver(on) {
+function setDataSaver(on, keep = true) {
   S.dataSaver = on;
-  lsSet('ds', on ? '1' : '0');
+  if (keep) lsSet('ds2', on ? '1' : '0');
   send({ t: 'stats', rx: S.stats.rx, tx: S.stats.tx, ds: on });
   toast(on ? T('js_datasaveronyouwillheareveryone') : T('js_datasaveroff'));
   renderAll();
@@ -2584,6 +3705,77 @@ function ChatTab(body) {
 function linkify(s) {
   return s.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
 }
+
+// Someone is waiting to join: a card hosts can't miss (like Google Meet's "Someone wants to join this call"),
+// with Admit and Deny right on it, a soft two-note chime for each new arrival, and the tab title flashing when
+// the meeting tab is in the background. It stays until everyone waiting has been let in or turned away.
+const Knock = {
+  seen: new Set(),
+  hiddenFor: '',
+  el: null,
+  titleTimer: null,
+  baseTitle: null,
+  update() {
+    if (!isMod()) return this.close();
+    const list = S.lobby || [];
+    const fresh = list.filter((l) => !this.seen.has(l.cid));
+    list.forEach((l) => this.seen.add(l.cid));
+    const key = list.map((l) => l.cid).join(',');
+    if (!list.length) { this.hiddenFor = ''; return this.close(); }
+    if (fresh.length) { this.hiddenFor = ''; this.chime(); }
+    this.flashTitle(list);
+    if (this.hiddenFor === key) return;
+    this.render(list, key);
+  },
+  render(list, key) {
+    const one = list.length === 1 ? list[0] : null;
+    const who = one ? one.name + (one.guest ? ' ' + T('js_knockguest') : '') : T('js_knockpeople', list.length);
+    const avs = h('div', { class: 'avs' }, ...list.slice(0, 3).map((l) => h('span', { style: `background:${tone(l.name)}` }, initials(l.name))));
+    const card = h('div', { class: 'lm-knock', role: 'alertdialog', 'aria-live': 'assertive', 'aria-label': one ? T('js_knockwantsone', who) : T('js_knockwantsmany', who) },
+      h('div', { class: 'top' }, avs,
+        h('div', { class: 'tx' }, h('b', {}, one ? T('js_knockwantsone', who) : T('js_knockwantsmany', who)),
+          h('span', {}, one ? T('js_knockwaiting') : list.slice(0, 3).map((l) => l.name).join(', ') + (list.length > 3 ? ' ' + T('js_knockandmore', list.length - 3) : ''))),
+        h('button', { class: 'x', title: T('js_knockhide'), 'aria-label': T('js_hide'), onclick: () => { this.hiddenFor = key; this.close(); } }, icon('x'))),
+      h('div', { class: 'act' },
+        one
+          ? [h('button', { class: 'deny', onclick: () => send({ t: 'deny', cid: one.cid }) }, T('js_deny')),
+            h('button', { class: 'admit', onclick: () => send({ t: 'admit', cid: one.cid }) }, T('js_admit'))]
+          : [h('button', { class: 'deny', onclick: () => { S.tab = 'people'; togglePanel(true); renderSide(); } }, T('js_knockviewall')),
+            h('button', { class: 'admit', onclick: () => send({ t: 'admit', cid: '*' }) }, T('js_knockadmitall', list.length))]));
+    if (this.el) this.el.replaceWith(card); else document.body.append(card);
+    this.el = card;
+    const b = card.querySelector('.admit');
+    if (b && !document.activeElement?.matches('input, textarea, [contenteditable="true"]')) b.focus({ preventScroll: true });
+  },
+  close() {
+    if (this.el) { this.el.remove(); this.el = null; }
+    if (!(S.lobby || []).length) this.flashTitle([]);
+  },
+  chime() {
+    try {
+      const ac = this.ac || (this.ac = new (window.AudioContext || window.webkitAudioContext)());
+      if (ac.state === 'suspended') ac.resume();
+      const t0 = ac.currentTime + 0.02;
+      [[659.25, 0], [880, 0.16]].forEach(([f, d]) => {
+        const o = ac.createOscillator(); const g = ac.createGain();
+        o.type = 'sine'; o.frequency.value = f;
+        g.gain.setValueAtTime(0, t0 + d); g.gain.linearRampToValueAtTime(0.18, t0 + d + 0.02); g.gain.exponentialRampToValueAtTime(0.001, t0 + d + 0.6);
+        o.connect(g).connect(ac.destination); o.start(t0 + d); o.stop(t0 + d + 0.65);
+      });
+    } catch (e) { /* no audio */ }
+  },
+  flashTitle(list) {
+    if (this.baseTitle === null) this.baseTitle = document.title;
+    clearInterval(this.titleTimer); this.titleTimer = null;
+    if (!list.length) { document.title = this.baseTitle; return; }
+    const msg = list.length === 1 ? `🔔 ${list[0].name} wants to join` : `🔔 ${list.length} people want to join`;
+    let on = false;
+    this.titleTimer = setInterval(() => {
+      if (!document.hidden) { document.title = this.baseTitle; return; }
+      on = !on; document.title = on ? msg : this.baseTitle;
+    }, 1000);
+  },
+};
 
 function PeopleTab(body) {
   const mod = isMod();
@@ -2686,8 +3878,12 @@ function BreakoutTab(body) {
   const roomKeys = Object.keys(plan.rooms);
   if (!S.bo.active) {
     if (!roomKeys.length) {
+      // Rooms planned on the course page come first. Teachers who may manage breakout rooms (they get the planning
+      // page link) can also set rooms up here, in the class.
+      if (S.boSetupHere && C.breakoutsUrl) return BreakoutSetup(body);
       body.append(h('p', {}, T('js_nobreakoutroomsaresetupyeteach')),
-        C.breakoutsUrl ? h('a', { href: C.breakoutsUrl, target: '_blank', class: 'lm-primary lm-linkbtn' }, T('js_setupbreakoutrooms')) : '');
+        C.breakoutsUrl ? h('a', { href: C.breakoutsUrl, target: '_blank', class: 'lm-primary lm-linkbtn' }, T('js_setupbreakoutrooms')) : '',
+        C.breakoutsUrl ? h('button', { class: 'sec', onclick: () => { S.boSetupHere = true; renderSide(); } }, T('js_bosetuphere')) : '');
       return;
     }
     const minutes = h('input', { type: 'number', min: 0, max: 240, value: 10, 'data-keep': 'bomin', style: 'width:5em' });
@@ -2712,6 +3908,62 @@ function BreakoutTab(body) {
       h('button', { onclick: () => send({ t: 'bo-extend', minutes: 5 }) }, '+5 min'),
       h('button', { onclick: () => send({ t: 'allNotes' }) }, T('js_exportallroomsnotes')),
       h('button', { class: 'danger', onclick: () => send({ t: 'bo-close' }) }, T('js_closeallrooms'))));
+}
+
+// Breakout set-up made in the meeting itself (no planning page): pick the number of rooms,
+// name them, then split everyone evenly or move people by hand. Hosts stay in the main room and can visit.
+function BreakoutSetup(body) {
+  const st = S.boSetup || (S.boSetup = { n: 2, names: [], assign: {} });
+  const keys = Array.from({ length: st.n }, (_, i) => 'r' + (i + 1));
+  const nameOf = (i) => (st.names[i] || '').trim() || T('js_boroomn', i + 1);
+  const people = [];
+  const seen = new Set();
+  for (const p of S.participants.values()) {
+    if (p.mod || seen.has(String(p.uid))) continue;
+    seen.add(String(p.uid));
+    people.push(p);
+  }
+  people.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  const split = (shuffle) => {
+    const list = people.map((p) => String(p.uid));
+    if (shuffle) for (let i = list.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [list[i], list[j]] = [list[j], list[i]]; }
+    st.assign = {};
+    list.forEach((uid, i) => { st.assign[uid] = keys[i % keys.length]; });
+    renderSide();
+  };
+  // Anyone not placed yet (or placed in a room that no longer exists) is filled in evenly.
+  const counts = Object.fromEntries(keys.map((k) => [k, 0]));
+  for (const p of people) { const k = st.assign[String(p.uid)]; if (k in counts) counts[k]++; }
+  for (const p of people) {
+    const uid = String(p.uid);
+    if (st.assign[uid] in counts) continue;
+    const k = keys.reduce((a, b) => (counts[b] < counts[a] ? b : a), keys[0]);
+    st.assign[uid] = k;
+    counts[k]++;
+  }
+  const rooms = Object.fromEntries(keys.map((k, i) => [k, nameOf(i)]));
+  const n = h('input', { type: 'number', min: 2, max: 10, value: st.n, style: 'width:4.5em', 'aria-label': T('js_bonumrooms'),
+    onchange: (e) => { st.n = Math.max(2, Math.min(10, parseInt(e.target.value, 10) || 2)); renderSide(); } });
+  const minutes = h('input', { type: 'number', min: 0, max: 240, value: st.min ?? 10, style: 'width:5em', 'aria-label': T('js_boautoclosemin'),
+    onchange: (e) => { st.min = Math.max(0, Math.min(240, parseInt(e.target.value, 10) || 0)); } });
+  const open = () => {
+    const assign = {};
+    for (const p of people) assign[String(p.uid)] = st.assign[String(p.uid)];
+    send({ t: 'bo-open', rooms, assign, minutes: st.min ?? 10 });
+  };
+  body.append(h('p', {}, T('js_bosetupintro')),
+    h('div', { class: 'row' }, h('label', {}, T('js_borooms') + ' ', n), h('label', {}, T('js_boautoclose') + ' ', minutes, ' ' + T('js_boautoclosenever'))),
+    h('div', { class: 'lm-bo-set' }, ...keys.map((k, i) => h('div', { class: 'lm-bo-room' },
+      h('input', { type: 'text', value: st.names[i] || '', placeholder: T('js_boroomn', i + 1), maxlength: 60, 'aria-label': T('js_boroomname', i + 1),
+        onchange: (e) => { st.names[i] = e.target.value; renderSide(); } }),
+      h('ul', { class: 'lm-rooms' }, ...people.filter((p) => st.assign[String(p.uid)] === k).map((p) => h('li', {}, p.name,
+        h('select', { 'aria-label': T('js_boroomfor', p.name), onchange: (e) => { st.assign[String(p.uid)] = e.target.value; renderSide(); } },
+          ...keys.map((kk, j) => h('option', { value: kk, selected: kk === k }, nameOf(j)))))))))),
+    people.length ? '' : h('p', { class: 'lm-muted' }, T('js_bopeopleappear')),
+    h('div', { class: 'row' },
+      h('button', { onclick: () => split(false) }, T('js_bosplitevenly')),
+      h('button', { onclick: () => split(true) }, T('js_boshuffle')),
+      h('button', { class: 'lm-primary', disabled: !people.length, onclick: open }, T('js_boopen'))));
 }
 
 // ------------------------------------------------------------------ shared + personal notes
@@ -3566,10 +4818,10 @@ const CC = {
       // Update the original line in place, wherever it is. A late translation of an older line must never pull the
       // bubble back to a speaker who has already finished (that made captions jump between people).
       const line = this.lines.find((l) => l.id === m.id) || this.history.find((l) => l.id === m.id);
-      const spoken = !!(line && line.translated); // already translated on this computer and read aloud
+      const alreadyTranslatedLocally = !!(line && line.spoken);
       if (line) Object.assign(line, { text: m.text, original: line.original || m.original, translated: true, pending: false, untranslated: false });
       else this.push({ id: m.id, cid: m.cid, name: m.name, text: m.text, original: m.original, translated: true });
-      if (!spoken) Voice.say(m.text, this.showLang(), m.cid);
+      if (!alreadyTranslatedLocally) { if (line) line.spoken = true; Voice.say(m.text, this.showLang(), m.cid); }
     } else {
       const pending = this.wantsTranslation(m.lang);
       this.push({ id: m.id, cid: m.cid, name: m.name, text: m.text, original: null, translated: false, pending, lang: m.lang });
@@ -3723,21 +4975,34 @@ const CAP_COLORS = ['#a46bff', '#3fa3ff', '#2fc46b', '#ff9f2e', '#ff5fb0', '#22c
 const capColor = (cid, name) => CAP_COLORS[[...String(name || cid)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % CAP_COLORS.length];
 setInterval(() => CC.render(), 1000);
 
-// On-device translation (Chrome/Edge desktop) when the server didn't translate a line within 2.5 s.
+// On-device translation (Chrome/Edge desktop): shown at once, replaced by the server's translation when it arrives.
 const Local = {
   cache: new Map(),
   async translate(m, cc) {
-    await sleep(2500);
-    const line = cc.lines.find((l) => l.id === m.id) || cc.history.find((l) => l.id === m.id);
+    // 27 Nov (faster captions): on Chrome/Edge desktop, translate on this computer straight away instead of
+    // waiting 2.5 s, so the reader sees words at once. The server's translation (better context) replaces it
+    // when it arrives. The spoken translation still waits up to 2.5 s for the server's version.
+    const t0 = Date.now();
+    const find = () => cc.lines.find((l) => l.id === m.id) || cc.history.find((l) => l.id === m.id);
+    if (!('Translator' in self)) {
+      await sleep(2500);
+      const l0 = find();
+      if (!l0 || l0.translated) return cc.render();
+      return this.giveUp(l0, cc);
+    }
+    let line = find();
     if (!line || line.translated) return cc.render();
-    if (!(T('js_translator') in self)) return this.giveUp(line, cc);
     try {
       const pair = { sourceLanguage: m.lang.split('-')[0], targetLanguage: cc.showLang().split('-')[0] };
       const key = pair.sourceLanguage + '>' + pair.targetLanguage;
       if (!this.cache.has(key)) this.cache.set(key, self.Translator.create(pair));
       const tr = await (await this.cache.get(key)).translate(m.text);
-      Object.assign(line, { original: line.text, text: tr, translated: true, pending: false });
-      Voice.say(tr, cc.showLang(), m.cid);
+      line = find();
+      if (!line || line.translated) return cc.render();
+      Object.assign(line, { original: line.text, text: tr, translated: true, local: true, pending: false });
+      cc.render();
+      await sleep(Math.max(0, 2500 - (Date.now() - t0)));
+      if (!line.spoken) { line.spoken = true; Voice.say(line.text, cc.showLang(), m.cid); }
     } catch (e) {
       return this.giveUp(line, cc);
     }
@@ -3872,8 +5137,9 @@ const Phraser = {
     this.frames.push(f);
     this.len += ms;
     this.silence = voiced ? 0 : this.silence + ms;
-    // End of phrase: a 650 ms pause, or a shorter pause once the phrase is long, or a hard cap.
-    if (this.silence > 650 || (this.len > 9000 && this.silence > 220) || this.len > 15000) this.flush();
+    // End of phrase: a 650 ms pause, or a short breath once the phrase is over 5 s, or a 10 s cap (keeps captions close to the speech).
+    // 27 Nov (faster captions): a 450 ms pause, a short breath once the phrase is over 3.5 s, or a 7 s cap.
+    if (this.silence > 450 || (this.len > 3500 && this.silence > 200) || this.len > 7000) this.flush();
   },
   flush() {
     const frames = this.frames;
@@ -3887,7 +5153,7 @@ const Phraser = {
   async upload(wav, seg) {
     try {
       const r = await fetch(`${W}/asr?lang=${encodeURIComponent(CC.prefs.speak)}&seg=${seg}&cid=${encodeURIComponent(S.cid || '')}`, {
-        method: 'POST', headers: { Authorization: 'Bearer ' + C.token, 'Content-Type': 'audio/wav' }, body: wav,
+        method: 'POST', headers: { Authorization: 'Bearer ' + C.token, 'Content-Type': 'audio/wav' }, body: wav, signal: AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
       });
       if (r.status === 409 || r.status === 502 || r.status === 404) {
         CC.serverAsr = false; // fall back to the browser's own final lines
@@ -4002,7 +5268,7 @@ const LangPicker = {
       this.mode = 'show';
     } else {
       CC.prefs.show = code;
-      if (code && T('js_translator') in self) {
+      if (code && 'Translator' in self) {
         // On-device translation packs (Chrome/Edge desktop) download after a click: start it now.
         self.Translator.create({ sourceLanguage: 'en', targetLanguage: code.split('-')[0] }).catch(() => {});
       }
@@ -4142,7 +5408,8 @@ const Recorder = {
     this.sources = new Map();
     this.active = true;
     if (S.mic) this.addAudio(S.mic);
-    for (const p of S.pulls.values()) if (p.kind === 'audio') this.addAudio(p.track);
+    if (S.screenAudio) this.addAudio(S.screenAudio);
+    for (const p of S.pulls.values()) if (p.kind === 'audio' || p.kind === 'screenaudio') this.addAudio(p.track);
     const stream = new MediaStream([...this.canvas.captureStream(15).getVideoTracks(), ...this.dest.stream.getAudioTracks()]);
     this.mr = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1200000, audioBitsPerSecond: 64000 });
     this.mr.ondataavailable = (e) => {
@@ -4340,12 +5607,15 @@ function startStats() {
     let tx = 0;
     let lost = 0;
     let recv = 0;
+    let cpuLimited = false;
     const st = await S.pc.getStats();
+    try { Net.sample(st); } catch (e) { console.warn('connection details', e); }
     st.forEach((r) => {
       if (r.type === 'transport') {
         rx += r.bytesReceived || 0;
         tx += r.bytesSent || 0;
       }
+      if (r.type === 'outbound-rtp' && r.kind === 'video' && r.qualityLimitationReason === 'cpu') cpuLimited = true;
       if (r.type === 'inbound-rtp' && r.kind === 'video') {
         lost += r.packetsLost || 0;
         recv += r.packetsReceived || 0;
@@ -4370,8 +5640,16 @@ function startStats() {
       const lossRate = (lost - S.stats.last.lost) / Math.max(1, recv - S.stats.last.recv + lost - S.stats.last.lost);
       if (lossRate > 0.08 && !S.dataSaver && !S.suggestedSaver) {
         S.suggestedSaver = true;
-        overlayAction(T('js_weakconnection'), T('js_turnondatasaveryouwillstillhear'), T('js_turnondatasaver'), () => { overlay(null); setDataSaver(true); }, true);
+        overlayAction(T('js_weakconnection'), T('js_turnondatasaveryouwillstillhear'), T('js_turnondatasaver'), () => { overlay(null); setDataSaver(true, false); }, true);
       }
+    }
+    // Smooth skin / Studio look are slowing this computer down (choppy video): turn them off.
+    S.cpuTicks = cpuLimited && !document.hidden && (S.smooth || S.look) ? (S.cpuTicks || 0) + 1 : 0;
+    if (S.cpuTicks >= 3) {
+      S.cpuTicks = 0;
+      if (S.smooth) setSmooth(false);
+      if (S.look) setLook(false);
+      toast(T('js_fxcpulooksoff'), 9000);
     }
     S.stats.last = { t: now, rx, tx, lost, recv };
     S.stats.rx = rx;
@@ -4393,9 +5671,12 @@ document.addEventListener('visibilitychange', () => {
       S.hidden = true;
       reconcile();
     }, 5000);
-  } else if (S.hidden) {
-    S.hidden = false;
-    reconcile();
+  } else {
+    resumeVideos();
+    if (S.hidden) {
+      S.hidden = false;
+      reconcile();
+    }
   }
 });
 
@@ -4420,7 +5701,7 @@ function overlayAction(title, text, label, fn, dismissable) {
 function cleanup() {
   try {
     if (Recorder.active) Recorder.stop();
-    [S.mic, S.cam, S.camRaw, S.screen].forEach((t) => t && t.stop());
+    [S.mic, S.cam, S.camRaw, S.screen, S.screenAudio].forEach((t) => t && t.stop());
     Blur.stop();
     Smooth.stop();
     Look.stop();
@@ -4497,7 +5778,7 @@ async function prejoin() {
     video.srcObject = null;
     if (S.camOn) {
       try {
-        preview = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } });
+        preview = await navigator.mediaDevices.getUserMedia(withDev({ video: { width: 1280, height: 720 } }));
         video.srcObject = preview;
         await applyFx();
       } catch (e) { toast((T('js_camerablocked') + ' ') + e.message); }
@@ -4532,7 +5813,7 @@ async function prejoin() {
           h('label', { class: 'lm-opt' },
             h('span', { class: 'ic' }, icon('feather')),
             h('span', { class: 'tx' }, h('b', {}, T('js_datasaver')), h('small', {}, T('js_heareveryoneandseeslideswithout'))),
-            h('input', { type: 'checkbox', checked: S.dataSaver, onchange: (e) => { S.dataSaver = e.target.checked; lsSet('ds', e.target.checked ? '1' : '0'); } }), h('span', { class: 'sw' })),
+            h('input', { type: 'checkbox', checked: S.dataSaver, onchange: (e) => { S.dataSaver = e.target.checked; lsSet('ds2', e.target.checked ? '1' : '0'); } }), h('span', { class: 'sw' })),
           C.avatarUrl ? h('button', { class: 'lm-opt', onclick: () => Avatar.open(video, draw) },
             h('span', { class: 'ic av' }, Avatar.face(30)),
             h('span', { class: 'tx' }, h('b', {}, T('js_yourpictureinclass')), h('small', {}, C.customPic ? T('js_shownonyourtileandnexttoyour') : T('js_addaphotoorafunavatarforyour'))),
@@ -4541,11 +5822,11 @@ async function prejoin() {
             h('span', { class: 'ic' }, icon('blur')),
             h('span', { class: 'tx' }, h('b', {}, T('js_background')), h('small', {}, bgLabel())),
             h('span', { class: 'go' }, icon('next'))) : '',
-          camOk ? h('label', { class: 'lm-opt' },
+          camOk && !HIDE_LOOKS ? h('label', { class: 'lm-opt' },
             h('span', { class: 'ic' }, icon('sun')),
             h('span', { class: 'tx' }, h('b', {}, T('js_studiolook')), h('small', {}, T('js_abrighterpictureandaslightzoom'))),
             h('input', { type: 'checkbox', checked: S.look, onchange: (e) => setLook(e.target.checked) }), h('span', { class: 'sw' })) : '',
-          camOk ? h('label', { class: 'lm-opt' },
+          camOk && !HIDE_LOOKS ? h('label', { class: 'lm-opt' },
             h('span', { class: 'ic' }, icon('sparkles')),
             h('span', { class: 'tx' }, h('b', {}, T('js_smoothskin')), h('small', {}, T('js_agentletouchupofyourcamera'))),
             h('input', { type: 'checkbox', checked: S.smooth, onchange: (e) => setSmooth(e.target.checked) }), h('span', { class: 'sw' })) : ''),
