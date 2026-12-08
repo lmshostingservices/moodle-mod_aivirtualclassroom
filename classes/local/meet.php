@@ -332,6 +332,10 @@ class meet {
         $config['v'] = $v;
         $config['strings'] = self::js_strings();
         $config['cloudEffects'] = (bool)get_config('mod_aivirtualclassroom', 'cloudeffects');
+        // Highest camera quality this person may choose (teachers and students/guests are set separately).
+        $ismod = !empty($config['me']['mod']);
+        $maxcam = (int)get_config('mod_aivirtualclassroom', $ismod ? 'maxcamteacher' : 'maxcamstudent');
+        $config['maxCamQ'] = in_array($maxcam, [720, 1080, 2160], true) ? $maxcam : ($ismod ? 2160 : 1080);
         if (!empty($config['cmid'])) {
             $config['slidesUrl'] = (new \moodle_url('/mod/aivirtualclassroom/slides.php', ['id' => $config['cmid']]))->out(false);
         }

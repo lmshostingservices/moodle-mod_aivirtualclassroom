@@ -1,4 +1,4 @@
-// AI Virtual Classroom browser client (shares its media, effects and tools with Virtual Meeting; synced to its release 2026-12-08.1).
+// AI Virtual Classroom browser client (shares its media, effects and tools with Virtual Meeting; synced to its release 2026-12-08.2).
 // Media: WebRTC to the Cloudflare Realtime SFU (via the Worker's authenticated proxy).
 // Signalling, chat, whiteboard, slides, polls, Q&A, notes and captions: one WebSocket to the room's Durable Object.
 //
@@ -324,12 +324,12 @@ const Net = {
   camWatch(c) {
     const raw = S.camRaw;
     const fxOn = !!(S.look || S.smooth || (S.bg && S.bg !== 'none'));
-    if (!raw || raw.readyState !== 'live' || raw.__fpsRescue || fxOn || !c.upFpsMax || c.limit || !raw.applyConstraints) { this.slowCam = 0; return; }
+    if (!raw || raw.readyState !== 'live' || raw.__fpsRescue || fxOn || S.camQ !== 'auto' || !c.upFpsMax || c.limit || !raw.applyConstraints) { this.slowCam = 0; return; }
     const st = raw.getSettings ? raw.getSettings() : {};
     this.slowCam = c.upFpsMax < 15 && (st.height || 0) >= 600 ? (this.slowCam || 0) + 1 : 0;
     if (this.slowCam < 3) return;
     raw.__fpsRescue = true;
-    raw.applyConstraints({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30 } }).catch(() => {});
+    raw.applyConstraints({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30 } }).then(() => setCamTier(1)).catch(() => {});
   },
   // Effects on, but the video sent is below 8 fps for 12 s: turn them off and say why, so the meeting stays watchable.
   // Frames the camera itself delivers per second (Chrome's track stats), or null where the browser can't tell.
@@ -452,7 +452,7 @@ const S = {
   blurAmt: Math.max(0, Math.min(1, parseFloat(lsGet('blurAmt') || '0.9'))),
   lookBright: Math.max(0, Math.min(1, parseFloat(lsGet('lookBright') || '0.5'))),
   lookZoom: Math.max(0, Math.min(1, parseFloat(lsGet('lookZoom2') || '0'))),
-  noiseSuppression: lsGet('ns') !== '0', dataSaver: lsGet('ds2') === '1', micId: lsGet('micId') || '', camId: lsGet('camId') || '', spkId: lsGet('spkId') || '', devs: { mic: [], cam: [], spk: [] },
+  noiseSuppression: lsGet('ns') !== '0', dataSaver: lsGet('ds2') === '1', camQ: ['720', '1080', '2160'].includes(lsGet('camQ')) && +lsGet('camQ') <= camQMax() ? lsGet('camQ') : 'auto', camTier: 1, micId: lsGet('micId') || '', camId: lsGet('camId') || '', spkId: lsGet('spkId') || '', devs: { mic: [], cam: [], spk: [] },
   view: 'auto', hand: false, handCount: 0, tab: 'chat',
   pulls: new Map(), // key -> {sid,name,cid,kind,mid,track,tr,rid}
   speaking: new Map(), lastSpoke: new Map(),
@@ -898,11 +898,10 @@ async function getMic() {
 
 async function getCam() {
   try {
-    // Trainers capture Full HD 1080p, students HD 720p, both at 30 fps.
+    // Each person's Video quality choice (camera menu), at 30 fps. Auto: trainers Full HD 1080p, students HD 720p.
+    const q = camTarget();
     const s = await navigator.mediaDevices.getUserMedia(withDev({
-      video: ME.mod
-        ? { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } }
-        : { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } },
+      video: { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: 30, max: 30 } },
     }));
     const t = s.getVideoTracks()[0];
     t.contentHint = 'motion';
@@ -911,6 +910,91 @@ async function getCam() {
     toast((T('js_cameranotavailable') + ' ') + e.message);
     return null;
   }
+}
+
+// ---------------------------------------------------------------- video quality (8 Dec, Jamie: 720p / 1080p HD / 4K)
+// Each person picks the quality their own camera sends, kept on this computer. The tier actually sent (1 = 720p,
+// 2 = 1080p, 4 = 4K) follows the camera's real size, so a camera that can't do 4K is never announced as 4K.
+const CAM_Q = { 720: { w: 1280, h: 720, label: T('js_camq_720') }, 1080: { w: 1920, h: 1080, label: T('js_camq_1080') }, 2160: { w: 3840, h: 2160, label: T('js_camq_2160') } };
+// Moodle: the site administrator sets the highest quality teachers and students may choose (plugin settings).
+function camQMax() {
+  const m = parseInt(C.maxCamQ, 10);
+  return [720, 1080, 2160].includes(m) ? m : 2160;
+}
+function camAuto() {
+  return ME.mod && camQMax() >= 1080 ? CAM_Q[1080] : CAM_Q[720];
+}
+function camTarget() {
+  return (+S.camQ <= camQMax() && CAM_Q[S.camQ]) || camAuto();
+}
+function camHeight(t) {
+  try { const st = t && t.getSettings ? t.getSettings() : {}; return Math.min(st.width || 0, st.height || 0) || st.height || 0; } catch (e) { return 0; }
+}
+function tierFor(h) {
+  return h >= 1440 ? 4 : h >= 900 ? 2 : 1;
+}
+// The camera's largest size, where the browser reports it (Chrome and Edge do).
+function camMaxHeight() {
+  try { const c = S.camRaw && S.camRaw.getCapabilities ? S.camRaw.getCapabilities() : {}; return (c.height && c.height.max) || 0; } catch (e) { return 0; }
+}
+// The sent camera changed size: give the simulcast layers that tier's sizes and bit rates, and tell everyone.
+async function setCamTier(tier) {
+  if (tier === S.camTier) return;
+  S.camTier = tier;
+  const tx = S.videoTx;
+  if (tx && tx.sender) {
+    try {
+      const p = tx.sender.getParameters();
+      const want = camEncodings();
+      (p.encodings || []).forEach((e, i) => {
+        const w = want.find((x) => x.rid && x.rid === e.rid) || (want.length === 1 && i === 0 ? want[0] : null);
+        if (!w) return;
+        e.maxBitrate = w.maxBitrate;
+        e.maxFramerate = w.maxFramerate;
+        if (w.scaleResolutionDownBy) e.scaleResolutionDownBy = w.scaleResolutionDownBy;
+      });
+      await tx.sender.setParameters(p);
+    } catch (e) { console.warn('camera layers', e); }
+  }
+  announceTracks();
+}
+async function setCamQuality(q) {
+  closePops();
+  S.camQ = q;
+  lsSet('camQ', q);
+  const t = camTarget();
+  if (!S.camOn || !S.camRaw) { toast(T('js_camqlater', q === 'auto' ? T('js_camqauto', t.label) : t.label)); renderBar(); return; }
+  await useCam(S.camId);
+  const got = camHeight(S.camRaw);
+  const fx = !FxSafe.off && !!(S.look || S.smooth || (S.bg && S.bg !== 'none'));
+  if (got && got < t.h - 40) {
+    toast(S.camRaw && S.camRaw.__fxSmall && fx
+      ? T('js_camqfx', { got, max: got >= 1000 ? '1080p' : '720p', want: t.label })
+      : T('js_camqcamera', got), 8000);
+  } else {
+    toast(T('js_camqsending', got ? got + 'p' : t.label) + (t.h >= 2160 ? ' ' + T('js_camq4knote') : ''), 7000);
+  }
+  renderBar();
+}
+function qualityMenu() {
+  const max = camMaxHeight();
+  const auto = camAuto();
+  const item = (q, label) => {
+    const need = q === 'auto' ? 0 : CAM_Q[q].h;
+    if (need > camQMax()) return ''; // above what the site allows in class: not offered
+    const off = !!(max && need && max < need);
+    return h('button', {
+      class: 'lm-menu-item lm-dev' + (S.camQ === q ? ' sel' : ''), disabled: off,
+      title: off ? T('js_camqcameramax', max) : '',
+      onclick: () => setCamQuality(q),
+    }, h('span', { class: 'lm-dev-dot' }), h('span', { class: 'lm-dev-name' }, label + (off ? ' ' + T('js_camqnotcamera') : '')));
+  };
+  const got = S.camOn ? camHeight(S.camRaw) : 0;
+  return [
+    h('div', { class: 'lm-menu-head' }, T('js_camqhead')),
+    item('auto', T('js_camqauto', auto.label)), item('720', CAM_Q[720].label), item('1080', CAM_Q[1080].label), item('2160', CAM_Q[2160].label),
+    got ? h('div', { class: 'lm-menu-note' }, T('js_camqnow', got)) : '',
+  ];
 }
 
 // ---------------------------------------------------------------- choosing mic, camera and speaker
@@ -1026,11 +1110,20 @@ setInterval(() => {
   document.querySelectorAll('.lm-tile video').forEach((v) => { if (v.srcObject && v.paused) v.play().catch(() => {}); });
 }, 3000);
 
-// Trainers send 1080p Full HD + 720p HD + 360p. Students send 720p HD + 360p + 180p.
-// The smaller layers are only used for thumbnails, or for 720p when a window is too small to show 1080p.
+// Simulcast layers by the tier the camera really sends (camera menu → Video quality):
+//   4K:    2160p + 1080p + 360p.   1080p: 1080p + 720p + 360p.   720p: 720p + 360p + 180p.
+// The smaller layers are for thumbnails, galleries, and main screens too small to show the top layer.
 function camEncodings() {
-  if (C.simulcast === false) return [{ maxBitrate: ME.mod ? 3000000 : 1500000, maxFramerate: 30 }];
-  return ME.mod
+  const t = S.camTier;
+  if (C.simulcast === false) return [{ maxBitrate: t === 4 ? 10000000 : t === 2 ? 3000000 : 1500000, maxFramerate: 30 }];
+  if (t === 4) {
+    return [
+      { rid: 'f', maxBitrate: 10000000, maxFramerate: 30 },
+      { rid: 'h', maxBitrate: 3000000, maxFramerate: 30, scaleResolutionDownBy: 2 },
+      { rid: 'q', maxBitrate: 400000, maxFramerate: 24, scaleResolutionDownBy: 6 },
+    ];
+  }
+  return t === 2
     ? [
       { rid: 'f', maxBitrate: 3000000, maxFramerate: 30 },
       { rid: 'h', maxBitrate: 1500000, maxFramerate: 30, scaleResolutionDownBy: 1.5 },
@@ -1045,12 +1138,23 @@ function camEncodings() {
     ];
 }
 
-// Full HD from a trainer only when the main screen is big enough to show it; otherwise their 720p HD layer.
+// The tier someone sends: announced as 'v1' / 'v2' / 'v4'. Older clients announce 'v': trainers 1080p, others 720p.
+function peerTier(p) {
+  const v = p.tr && p.tr.v;
+  if (v === 'v4') return 4;
+  if (v === 'v2') return 2;
+  if (v === 'v1') return 1;
+  return p.mod ? 2 : 1;
+}
+
+// The top layer only when the main screen is big enough to show it (1080p from 1400 px wide, 4K from 2800 px);
+// otherwise the next layer (720p from a 1080p camera, 1080p from a 4K camera).
 function bigRid(p) {
-  if (!p.mod) return 'f';
+  const tier = peerTier(p);
+  if (tier === 1) return 'f';
   const el = $('#lm-stage-content');
   const px = (el ? el.clientWidth : window.innerWidth) * (window.devicePixelRatio || 1);
-  return px >= 1400 ? 'f' : 'h';
+  return px >= (tier === 4 ? 2800 : 1400) ? 'f' : 'h';
 }
 
 // The media connection failed (network change, Wi-Fi drop, a media server restart): keep rebuilding it quietly,
@@ -1135,7 +1239,7 @@ function announceTracks() {
   if (!S.sid) return;
   send({
     t: 'tracks', sid: S.sid,
-    tr: { a: S.audioTx ? 'a' : null, v: S.videoTx ? 'v' : null, s: S.screenTx ? (S.screenAudioTx ? 'sa' : 's') : null, sim: C.simulcast !== false },
+    tr: { a: S.audioTx ? 'a' : null, v: S.videoTx ? 'v' + S.camTier : null, s: S.screenTx ? (S.screenAudioTx ? 'sa' : 's') : null, sim: C.simulcast !== false },
     mu: { a: !S.micOn || !S.mic, v: !S.camOn || !S.cam },
   });
 }
@@ -1166,14 +1270,17 @@ async function fitCamForEffects(raw) {
   if (fx && !fitCamForEffects.warned && Net.softwareGl()) { fitCamForEffects.warned = true; toast(T('js_fxsoftwarewarn'), 14000); }
   const st = raw.getSettings ? raw.getSettings() : {};
   try {
-    // Only on built-in (Intel) or software graphics: strong graphics cards keep full 1080p, so Blur keeps its full precision.
+    // Effects run at up to 720p on built-in (Intel) or software graphics and up to 1080p on graphics cards, so Blur
+    // keeps its full precision without a 4K picture to process. Back to the chosen quality when effects go off.
     const weakGpu = Net.softwareGl() || /intel/i.test(Net._gpu || '');
-    if (fx && weakGpu && (st.height || 0) > 720) {
+    const fxMax = weakGpu ? CAM_Q[720] : CAM_Q[1080];
+    if (fx && (st.height || 0) > fxMax.h) {
       raw.__fxSmall = true;
-      await raw.applyConstraints({ width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } });
+      await raw.applyConstraints({ width: { ideal: fxMax.w }, height: { ideal: fxMax.h }, frameRate: { ideal: 30, max: 30 } });
     } else if (!fx && raw.__fxSmall) {
       raw.__fxSmall = false;
-      await raw.applyConstraints({ width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } });
+      const t = camTarget();
+      await raw.applyConstraints({ width: { ideal: t.w }, height: { ideal: t.h }, frameRate: { ideal: 30, max: 30 } });
     }
   } catch (e) { /* keep the current size */ }
 }
@@ -1192,6 +1299,7 @@ function nativeBlurOk(raw) {
 async function buildCam(raw) {
   Blur.failed = false;
   await fitCamForEffects(raw);
+  if (raw) setCamTier(tierFor(camHeight(raw))).catch(() => {});
   // 30 Nov: hardware blur that we switched on stayed on the camera after Blur was turned off (or a picture chosen).
   if (raw && raw.__nativeBlur && S.bg !== 'blur') {
     raw.__nativeBlur = false;
@@ -3139,7 +3247,7 @@ function layout() {
     for (const p of tiles) {
       if (count >= stripMax) break;
       if (p.cid === S.cid || !videoAllowedFor(p)) continue;
-      want.set(p.cid, p.mod && ridFor === 'f' ? 'h' : ridFor); // a trainer's 720p layer is already HD in a gallery tile
+      want.set(p.cid, peerTier(p) >= 2 && ridFor === 'f' ? 'h' : ridFor); // a 1080p or 4K camera's middle layer is HD enough for a gallery tile
       count++;
     }
     // Tab in the background: keep every video running on its smallest layer (no stall when you come back, and
@@ -3528,7 +3636,7 @@ function renderBar() {
           h('div', { class: 'lm-pop menu' }, ...devMenu('mic'), ...devMenu('spk'), h('div', { class: 'lm-menu-head' }, T('js_sound')), check('mic', T('js_removebackgroundnoise'), S.noiseSuppression, setNoiseSuppression), h('div', { class: 'lm-menu-note' + (S.noiseSuppression && !/^on/.test(Denoise.status) ? ' warn' : '') }, T('js_ainoisefilter', Denoise.statusText()))))),
       h('div', { class: 'lm-split' }, btn(S.camOn ? T('js_stopvideo') : T('js_startvideo'), S.camOn ? 'cam' : 'camOff', () => toggleCam(), { cls: S.camOn ? '' : 'off', disabled: !camAllowed() && !S.camOn, title: camAllowed() ? T('js_camera') : T('js_camerasareoffinthisroomtosave') }),
         pop(h('button', { class: 'lm-split-lang', title: T('js_cameraoptions'), 'aria-label': T('js_cameraoptions'), onclick: toggleOpen }, h('span', { class: 'chev' }, icon('next'))),
-          h('div', { class: 'lm-pop menu' }, ...devMenu('cam')))),
+          h('div', { class: 'lm-pop menu' }, ...devMenu('cam'), ...qualityMenu()))),
       btn(S.screen ? T('js_stopshare') : T('js_share'), S.screen ? 'stop' : 'screen', toggleScreen, { cls: S.screen ? 'on' : '', disabled: !isMod() && !C.studentScreenShare && !pol().present })),
     h('div', { class: 'lm-group lm-fold' },
       h('div', { class: 'lm-split' + (S.bg === 'blur' ? ' on' : '') },

@@ -97,4 +97,24 @@ if ($ADMIN->fulltree) {
         get_string('settings_studentscreenshare_desc', 'mod_aivirtualclassroom'),
         0
     ));
+    // Highest camera quality people may choose in class (camera menu > Video quality). Higher quality uses more data.
+    $camqualities = [
+        720 => get_string('settings_camq_720', 'mod_aivirtualclassroom'),
+        1080 => get_string('settings_camq_1080', 'mod_aivirtualclassroom'),
+        2160 => get_string('settings_camq_2160', 'mod_aivirtualclassroom'),
+    ];
+    $settings->add(new admin_setting_configselect(
+        'mod_aivirtualclassroom/maxcamteacher',
+        get_string('settings_maxcamteacher', 'mod_aivirtualclassroom'),
+        get_string('settings_maxcamteacher_desc', 'mod_aivirtualclassroom'),
+        2160,
+        $camqualities
+    ));
+    $settings->add(new admin_setting_configselect(
+        'mod_aivirtualclassroom/maxcamstudent',
+        get_string('settings_maxcamstudent', 'mod_aivirtualclassroom'),
+        get_string('settings_maxcamstudent_desc', 'mod_aivirtualclassroom'),
+        1080,
+        $camqualities
+    ));
 }

@@ -1,5 +1,13 @@
 # Changes
 
+## 2.8.0 (2026121301)
+Follows the shared LMS Labs meeting client release 2026-12-08.2.
+- **Video quality choice.** Everyone can choose their camera quality in the camera menu: Auto (teachers 1080p, students 720p, as before), 720p HD, 1080p Full HD or 4K Ultra HD. The choice is kept on each computer. Options the camera can't do are greyed out, and a message says what is really sent.
+- 4K cameras send 2160p, 1080p and 360p layers. Viewers get the 4K layer only on a main screen at least 2800 px wide, otherwise 1080p. Gallery tiles use the middle layer.
+- Background effects run at up to 1080p (720p on Intel or software graphics), and the camera goes back to the chosen quality when they are turned off.
+- **New settings:** Highest camera quality for teachers (default 4K) and for students and guests (default 1080p). Options above the limit are not offered in class.
+- People still on an older version keep seeing everyone as before.
+
 ## 2.7.0 (2026121300)
 Brings the meeting room up to date with the shared LMS Labs meeting client (Virtual Meeting release 2026-12-08.1). Moodle features (course planning page for breakout rooms, LMS Labs credit, roles, language strings) are unchanged.
 
