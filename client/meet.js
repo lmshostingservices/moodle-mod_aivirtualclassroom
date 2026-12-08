@@ -1,4 +1,4 @@
-// AI Virtual Classroom browser client (shares its media, effects and tools with Virtual Meeting; synced to its release 2026-12-08.2).
+// AI Virtual Classroom browser client (shares its media, effects and tools with Virtual Meeting; synced to its release 2026-12-08.4).
 // Media: WebRTC to the Cloudflare Realtime SFU (via the Worker's authenticated proxy).
 // Signalling, chat, whiteboard, slides, polls, Q&A, notes and captions: one WebSocket to the room's Durable Object.
 //
@@ -273,6 +273,7 @@ const Net = {
     this.adapt(cur);
     this.fxWatch(cur);
     this.camWatch(cur);
+    this.qualityWatch(cur);
     this.render();
   },
   // Freezes over the last minute.
@@ -330,6 +331,19 @@ const Net = {
     if (this.slowCam < 3) return;
     raw.__fpsRescue = true;
     raw.applyConstraints({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30 } }).then(() => setCamTier(1)).catch(() => {});
+  },
+  // A chosen Video quality this computer can't keep up with (8 Dec, Abril: 4K camera on Intel HD 4600, "sending
+  // 720p 1 fps", then "1440p 14 fps", both held back by the computer): below 15 fps for 12 s, held back by the computer, no effects on (fxWatch
+  // handles those) -> one step down (4K -> 1080p -> 720p -> Auto), for this class only; the saved choice stays.
+  qualityWatch(c) {
+    const fxOn = !FxSafe.off && !!(S.look || S.smooth || (S.bg && S.bg !== 'none'));
+    if (S.camQ === 'auto' || fxOn || !S.camOn || !c.upFpsMax || Date.now() - (S.camOpenedAt || 0) < 15000) { this.slowQ = 0; return; }
+    this.slowQ = c.upFpsMax < 15 && c.limit === 'cpu' ? (this.slowQ || 0) + 1 : 0;
+    if (this.slowQ < 3) return;
+    this.slowQ = 0;
+    const next = { 2160: '1080', 1080: '720', 720: 'auto' }[S.camQ];
+    const fps = c.upFpsMax;
+    setCamQuality(next, { save: false, why: T('js_camqstepdown', { fps, from: CAM_Q[S.camQ].label, to: next === 'auto' ? T('js_camqautoshort') : CAM_Q[next].label }) });
   },
   // Effects on, but the video sent is below 8 fps for 12 s: turn them off and say why, so the meeting stays watchable.
   // Frames the camera itself delivers per second (Chrome's track stats), or null where the browser can't tell.
@@ -452,7 +466,7 @@ const S = {
   blurAmt: Math.max(0, Math.min(1, parseFloat(lsGet('blurAmt') || '0.9'))),
   lookBright: Math.max(0, Math.min(1, parseFloat(lsGet('lookBright') || '0.5'))),
   lookZoom: Math.max(0, Math.min(1, parseFloat(lsGet('lookZoom2') || '0'))),
-  noiseSuppression: lsGet('ns') !== '0', dataSaver: lsGet('ds2') === '1', camQ: ['720', '1080', '2160'].includes(lsGet('camQ')) && +lsGet('camQ') <= camQMax() ? lsGet('camQ') : 'auto', camTier: 1, micId: lsGet('micId') || '', camId: lsGet('camId') || '', spkId: lsGet('spkId') || '', devs: { mic: [], cam: [], spk: [] },
+  noiseSuppression: lsGet('ns') !== '0', dataSaver: lsGet('ds2') === '1', camQ: ['720', '1080', '2160'].includes(lsGet('camQ')) && +lsGet('camQ') <= camQMax() ? lsGet('camQ') : 'auto', camTier: 1, camGot: 0, camReal: new Map(), micId: lsGet('micId') || '', camId: lsGet('camId') || '', spkId: lsGet('spkId') || '', devs: { mic: [], cam: [], spk: [] },
   view: 'auto', hand: false, handCount: 0, tab: 'chat',
   pulls: new Map(), // key -> {sid,name,cid,kind,mid,track,tr,rid}
   speaking: new Map(), lastSpoke: new Map(),
@@ -905,6 +919,14 @@ async function getCam() {
     }));
     const t = s.getVideoTracks()[0];
     t.contentHint = 'motion';
+    // What the camera really opened at, before any effect resizes it. A camera that lists 4K but opens at less
+    // (8 Dec, MX Brio: lists 3840x2160, Chrome opens 1920x1080 at most) gets the higher choices greyed out.
+    const got = camHeight(t);
+    S.camGot = got;
+    S.camOpenedAt = Date.now();
+    const key = camDevKey(t);
+    if (got && got < q.h - 40) S.camReal.set(key, got);
+    else if (got > (S.camReal.get(key) || Infinity)) S.camReal.delete(key); // it can do more now (another USB port)
     return t;
   } catch (e) {
     toast((T('js_cameranotavailable') + ' ') + e.message);
@@ -933,9 +955,16 @@ function camHeight(t) {
 function tierFor(h) {
   return h >= 1440 ? 4 : h >= 900 ? 2 : 1;
 }
-// The camera's largest size, where the browser reports it (Chrome and Edge do).
+function camDevKey(t) {
+  try { return (t.getSettings().deviceId || '') || t.label || 'cam'; } catch (e) { return 'cam'; }
+}
+// The camera's largest size: what it really opened at when asked for more, else what the browser lists.
 function camMaxHeight() {
-  try { const c = S.camRaw && S.camRaw.getCapabilities ? S.camRaw.getCapabilities() : {}; return (c.height && c.height.max) || 0; } catch (e) { return 0; }
+  const t = S.camRaw;
+  if (!t) return 0;
+  const real = S.camReal.get(camDevKey(t));
+  if (real) return real;
+  try { const c = t.getCapabilities ? t.getCapabilities() : {}; return (c.height && c.height.max) || 0; } catch (e) { return 0; }
 }
 // The sent camera changed size: give the simulcast layers that tier's sizes and bit rates, and tell everyone.
 async function setCamTier(tier) {
@@ -958,21 +987,27 @@ async function setCamTier(tier) {
   }
   announceTracks();
 }
-async function setCamQuality(q) {
+async function setCamQuality(q, opt = {}) {
   closePops();
   S.camQ = q;
-  lsSet('camQ', q);
+  if (opt.save !== false) lsSet('camQ', q);
   const t = camTarget();
+  if (opt.why) {
+    if (S.camOn && S.camRaw) await useCam(S.camId);
+    toast(opt.why, 10000);
+    renderBar();
+    return;
+  }
   if (!S.camOn || !S.camRaw) { toast(T('js_camqlater', q === 'auto' ? T('js_camqauto', t.label) : t.label)); renderBar(); return; }
   await useCam(S.camId);
-  const got = camHeight(S.camRaw);
-  const fx = !FxSafe.off && !!(S.look || S.smooth || (S.bg && S.bg !== 'none'));
+  const got = S.camGot;
+  const sent = camHeight(S.camRaw);
   if (got && got < t.h - 40) {
-    toast(S.camRaw && S.camRaw.__fxSmall && fx
-      ? T('js_camqfx', { got, max: got >= 1000 ? '1080p' : '720p', want: t.label })
-      : T('js_camqcamera', got), 8000);
+    toast(T('js_camqcamera', got) + (t.h >= 2160 ? ' ' + T('js_camqusb3') : ''), 10000);
+  } else if (sent && sent < t.h - 40) {
+    toast(T('js_camqfx', { got: sent, max: sent >= 1000 ? '1080p' : '720p', want: t.label }), 8000);
   } else {
-    toast(T('js_camqsending', got ? got + 'p' : t.label) + (t.h >= 2160 ? ' ' + T('js_camq4knote') : ''), 7000);
+    toast(T('js_camqsending', sent ? sent + 'p' : t.label) + (t.h >= 2160 ? ' ' + T('js_camq4knote') : ''), 7000);
   }
   renderBar();
 }
