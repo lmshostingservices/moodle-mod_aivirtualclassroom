@@ -33,6 +33,7 @@ Brings the meeting room up to date with the shared LMS Labs meeting client (Virt
 - Raised hands play a two-note sound for others; the board re-lays the tiles when opened or closed.
 - Breakout rooms can also be set up inside the class (2 to 10 rooms, split evenly or shuffle, auto-close), next to the course planning page.
 - Data saver from the weak-connection prompt lasts one class only, with a top-bar chip to turn it off.
+- Price shown correctly everywhere: 1 LMS Labs credit = 3 learner-hours (the README, settings page and attendance report said 2, so the report showed credits 1.5 times too high).
 - Fixed: on sites using a translated language pack, the on-device caption translator could be skipped (a browser feature check had become a language string, now removed).
 
 ## 2.6.1 (2026121201)

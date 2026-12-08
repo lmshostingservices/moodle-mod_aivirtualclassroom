@@ -132,7 +132,7 @@ foreach (
 }
 echo html_writer::tag('p', get_string('learnersummary', 'mod_aivirtualclassroom', (object)[
     'hours' => format_float($learnersecs / 3600, 1),
-    'credits' => format_float($learnersecs / 7200, 1),
+    'credits' => format_float($learnersecs / 10800, 1),
 ]), ['class' => 'alert alert-info']);
 echo html_writer::div(html_writer::link(
     new moodle_url($url, ['download' => 1]),
