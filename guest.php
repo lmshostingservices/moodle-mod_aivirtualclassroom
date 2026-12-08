@@ -57,7 +57,7 @@ $blocked = $keyok ? meet::guest_block_reason($aivirtualclassroom, $cminfo, $cour
 function aivirtualclassroom_guest_name(string $typed): string {
     $suffix = ' (' . get_string('guest') . ')';
     $typed = trim($typed);
-    if (
+    while (
         core_text::strlen($typed) > core_text::strlen($suffix) &&
             core_text::substr($typed, -core_text::strlen($suffix)) === $suffix
     ) {
