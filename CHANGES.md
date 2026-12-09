@@ -1,5 +1,8 @@
 # Changes
 
+## 2.8.2 (2026121304)
+No change to how the activity works. The automated checks no longer test Moodle 4.4, which this plugin does not support (it needs Moodle 4.5 or later). Nothing to do after upgrading.
+
 ## 2.8.1 (2026121303)
 Security hardening after an independent review. Nothing to set up: upgrade as usual. Teachers will notice the new guest link controls.
 
