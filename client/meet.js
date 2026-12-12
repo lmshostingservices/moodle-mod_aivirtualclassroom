@@ -1,18 +1,39 @@
-// AI Virtual Classroom browser client (shares its media, effects and tools with Virtual Meeting; synced to its release 2026-12-08.4).
-// Media: WebRTC to the Cloudflare Realtime SFU (via the Worker's authenticated proxy).
-// Signalling, chat, whiteboard, slides, polls, Q&A, notes and captions: one WebSocket to the room's Durable Object.
+// This file is part of Moodle - https://moodle.org/
 //
-// Bandwidth savers built in (Cloudflare bills only data *delivered* to participants):
-//  * Simulcast: cameras are sent in 2-3 qualities; each viewer pulls the smallest one that fits its tile.
-//  * Only visible cameras are pulled (max N per person, teachers first); muted/off cameras are never pulled.
-//  * Camera policy per room (everyone / teachers only / audio only) + spotlight for one student.
-//  * Hidden browser tab or Data Saver = no incoming camera video at all.
-//  * Opus mono + DTX (near-zero audio while silent), capped bitrates, low-fps screen share.
-//  * Slides render locally from a PDF (bytes once, not a video stream); whiteboard is vector data.
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+
+/**
+ * AI Virtual Classroom browser client (shares its media, effects and tools with Virtual Meeting; synced to its release 2026-12-08.4).
+ * Media: WebRTC to the Cloudflare Realtime SFU (via the Worker's authenticated proxy).
+ * Signalling, chat, whiteboard, slides, polls, Q&A, notes and captions: one WebSocket to the room's Durable Object.
+ *
+ * Bandwidth savers built in (Cloudflare bills only data *delivered* to participants):
+ * * Simulcast: cameras are sent in 2-3 qualities; each viewer pulls the smallest one that fits its tile.
+ * * Only visible cameras are pulled (max N per person, teachers first); muted/off cameras are never pulled.
+ * * Camera policy per room (everyone / teachers only / audio only) + spotlight for one student.
+ * * Hidden browser tab or Data Saver = no incoming camera video at all.
+ * * Opus mono + DTX (near-zero audio while silent), capped bitrates, low-fps screen share.
+ * * Slides render locally from a PDF (bytes once, not a video stream); whiteboard is vector data.
+ *
+ * @copyright  2026 LMS Hosting Services
+ * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ */
 /* eslint-disable no-console */
 
 import { LANGUAGES, REGIONS, findLang, searchLangs, suggested } from './languages.js';
 import { T } from './strings.js';
+import { callService } from './service.js';
 
 const C = window.AIVC_CONFIG;
 const W = C.worker.replace(/\/$/, '');
@@ -502,13 +523,24 @@ const Token = {
     return Token.exp(token) > Date.now() / 1000 + margin;
   },
   async renew() {
-    if (!C.tokenUrl || Token.lost || S.left || S.ended) return;
-    const body = new URLSearchParams();
-    if (C.sesskey) body.set('sesskey', C.sesskey);
-    if (ME.guest) {
-      body.set('uid', ME.uid);
-      body.set('name', ME.name);
+    if (Token.lost || S.left || S.ended) return;
+    if (!ME.guest) {
+      // Moodle users renew through the plugin's External Service; access is checked again each time.
+      if (!C.serviceUrl) return;
+      try {
+        const j = await callService('mod_aivirtualclassroom_renew_token', { cmid: C.cmid });
+        if (j.status === 'ok' && j.token) C.token = j.token;
+        else if (j.status === 'access') Token.lost = true;
+      } catch (e) {
+        // A lapsed login or a moment offline is not a loss of access: try again at the next renewal or reconnect.
+      }
+      return;
     }
+    // Guests have no Moodle session: their invite link renews the token (guest.php checks the link each time).
+    if (!C.tokenUrl) return;
+    const body = new URLSearchParams();
+    body.set('uid', ME.uid);
+    body.set('name', ME.name);
     try {
       const r = await fetch(C.tokenUrl, { method: 'POST', credentials: 'same-origin', body });
       const j = await r.json().catch(() => ({}));
@@ -2909,12 +2941,11 @@ const Avatar = {
     return c;
   },
   async save(dataUrl) {
-    const body = new URLSearchParams({ sesskey: C.sesskey });
-    if (dataUrl) body.set('data', dataUrl); else body.set('remove', '1');
     try {
-      const r = await fetch(C.avatarUrl, { method: 'POST', credentials: 'same-origin', body });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok || !j.pic) throw new Error(j.error || T('js_couldnotsaveyourpicture'));
+      const j = await callService('mod_aivirtualclassroom_save_avatar',
+        dataUrl ? { cmid: C.cmid, data: dataUrl } : { cmid: C.cmid, remove: true })
+        .catch((e) => { throw new Error(e.message || T('js_couldnotsaveyourpicture')); });
+      if (!j || !j.pic) throw new Error(T('js_couldnotsaveyourpicture'));
       ME.pic = j.pic;
       C.token = j.token; // the class sees the new picture when you join
       C.customPic = !!j.custom;
@@ -3753,7 +3784,7 @@ function renderBar() {
           }) : '',
           isMod() && S.room && S.room.slates && S.room.stage !== 'slates' ? item('grid', T('js_backtostudentboards'), () => send({ t: 'slates', op: 'reopen' })) : '',
           item('notes', T('js_presentafilepowerpointpdfword'), () => Slides.pick()),
-          isMod() && C.quizUrl ? item('quiz', S.quiz ? T('js_aiquizresults') : T('js_aiquizfromslides'), () => quizMod().then((Q) => (S.quiz ? Q.openResults() : Q.openMaker(Slides)))) : '',
+          isMod() && C.canQuiz ? item('quiz', S.quiz ? T('js_aiquizresults') : T('js_aiquizfromslides'), () => quizMod().then((Q) => (S.quiz ? Q.openResults() : Q.openMaker(Slides)))) : '',
           S.room && S.room.pres ? item('present', T('js_show', S.room.pres.name), () => send({ t: 'stage', mode: 'pres' })) : '',
           S.room && S.room.stage !== 'grid' ? item('grid', T('js_backtovideo'), () => send({ t: 'stage', mode: 'grid' })) : '')) : '',
       btn(showingSpeaker ? T('js_gallery') : T('js_speaker'), showingSpeaker ? 'grid' : 'speaker', () => { S.view = showingSpeaker ? 'gallery' : 'speaker'; renderAll(); }, { title: showingSpeaker ? T('js_galleryview') : T('js_speakerview') })),
@@ -4230,16 +4261,15 @@ const Notes = {
     this.mine = text;
     lsSet('notes:' + C.title, text);
     clearTimeout(this.saveTimer);
-    if (!C.notesUrl) return;
+    if (!C.canSaveNotes) return;
     this.saveTimer = setTimeout(async () => {
-      const fd = new FormData();
-      fd.append('sesskey', C.sesskey);
-      fd.append('content', text);
+      let ok = false;
       try {
-        const r = await fetch(C.notesUrl, { method: 'POST', body: fd, credentials: 'same-origin' });
-        const st = $('#lm-notes-status');
-        if (st) st.textContent = r.ok ? (T('js_savedtomoodle') + ' ') + fmtTime(Date.now()) : T('js_notsavedcheckyourconnection');
+        await callService('mod_aivirtualclassroom_save_notes', { cmid: C.cmid, content: text });
+        ok = true;
       } catch (e) { /* retried on next keystroke */ }
+      const st = $('#lm-notes-status');
+      if (st) st.textContent = ok ? (T('js_savedtomoodle') + ' ') + fmtTime(Date.now()) : T('js_notsavedcheckyourconnection');
     }, 1500);
   },
   tab(body) {
@@ -4263,7 +4293,7 @@ const Notes = {
         h('button', { onclick: () => download(`${C.title} - my notes.md`, `# ${C.title} — ${T('js_mynotes')}\n\n${Notes.mine}\n`) }, icon('download'), T('js_download')),
         h('button', { onclick: (e) => Notes.summariseMine(e.currentTarget, ta) }, icon('sparkles'), T('js_aisummary')),
         C.exportUrl ? h('a', { class: 'lm-linkbtn', target: '_blank', href: C.exportUrl + '&type=mine' }, T('js_exportfrommoodle')) : '',
-        h('span', { id: 'lm-notes-status', class: 'lm-muted' }, C.notesUrl ? '' : T('js_savedinthisbrowseronly'))));
+        h('span', { id: 'lm-notes-status', class: 'lm-muted' }, C.canSaveNotes ? '' : T('js_savedinthisbrowseronly'))));
     }
   },
 };
@@ -6008,7 +6038,7 @@ async function prejoin() {
             h('span', { class: 'ic' }, icon('feather')),
             h('span', { class: 'tx' }, h('b', {}, T('js_datasaver')), h('small', {}, T('js_heareveryoneandseeslideswithout'))),
             h('input', { type: 'checkbox', checked: S.dataSaver, onchange: (e) => { S.dataSaver = e.target.checked; lsSet('ds2', e.target.checked ? '1' : '0'); } }), h('span', { class: 'sw' })),
-          C.avatarUrl ? h('button', { class: 'lm-opt', onclick: () => Avatar.open(video, draw) },
+          C.canAvatar ? h('button', { class: 'lm-opt', onclick: () => Avatar.open(video, draw) },
             h('span', { class: 'ic av' }, Avatar.face(30)),
             h('span', { class: 'tx' }, h('b', {}, T('js_yourpictureinclass')), h('small', {}, C.customPic ? T('js_shownonyourtileandnexttoyour') : T('js_addaphotoorafunavatarforyour'))),
             h('span', { class: 'go' }, icon('next'))) : '',
