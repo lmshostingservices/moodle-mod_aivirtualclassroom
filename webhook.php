@@ -23,8 +23,9 @@
  */
 
 // phpcs:disable moodle.Files.RequireLogin.Missing -- authenticated by HMAC signature.
-// Public on purpose: called by the AI Virtual Classroom Worker, not a browser. No require_login();
-// every request must carry an HMAC-SHA256 signature made with the site secret, checked below.
+// Public on purpose: called server to server by the LMS Labs live class service, never by a browser or a
+// Moodle user, so it is not an External Service (there is no user, session or web service token to check).
+// No require_login(): every request must carry an HMAC-SHA256 signature made with the site secret, checked below.
 define('NO_MOODLE_COOKIES', true);
 define('AJAX_SCRIPT', true);
 

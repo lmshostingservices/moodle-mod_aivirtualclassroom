@@ -75,12 +75,13 @@ $config = [
         'content',
         ['aivirtualclassroomid' => $aivirtualclassroom->id, 'userid' => $USER->id]
     ),
-    'notesUrl' => (new moodle_url('/mod/aivirtualclassroom/notes.php', ['id' => $cm->id]))->out(false),
+    'canSaveNotes' => true,
     'exportUrl' => (new moodle_url('/mod/aivirtualclassroom/export.php', ['id' => $cm->id]))->out(false),
     'sesskey' => sesskey(),
-    'tokenUrl' => (new moodle_url('/mod/aivirtualclassroom/token.php', ['id' => $cm->id]))->out(false),
+    // Token renewal, notes, class picture and AI quiz go through the plugin's External Services (db/services.php).
+    'serviceUrl' => (new moodle_url('/lib/ajax/service.php'))->out(false),
     'cmid' => (int)$cm->id,
-    'quizUrl' => $ismod ? (new moodle_url('/mod/aivirtualclassroom/quiz.php', ['id' => $cm->id]))->out(false) : null,
+    'canQuiz' => $ismod,
     'guestUrl' => $guesturl,
     'guestInvite' => $guesturl ? meet::guest_invite($aivirtualclassroom, $course, $context, $guesturl) : null,
     'title' => format_string($aivirtualclassroom->name, true, ['context' => $context]),
@@ -89,7 +90,7 @@ $config = [
     'breakoutsUrl' => has_capability('mod/aivirtualclassroom:managebreakouts', $context)
         ? (new moodle_url('/mod/aivirtualclassroom/breakouts.php', ['id' => $cm->id]))->out(false) : null,
     'me' => ['uid' => (string)$USER->id, 'name' => fullname($USER), 'pic' => $picurl, 'mod' => $ismod],
-    'avatarUrl' => (new moodle_url('/mod/aivirtualclassroom/avatar.php', ['id' => $cm->id]))->out(false),
+    'canAvatar' => true,
     'moodlePic' => $moodlepic,
     'customPic' => (bool)$custompic,
     'maxVideo' => max(1, (int)($cfg->maxvideo ?? 12)),

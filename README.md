@@ -2,16 +2,30 @@
 
 AI Virtual Classroom is a live class activity for Moodle™ from LMS Labs. Install it and teach: there is nothing to host and nothing to configure. Live audio, video and screen shares run on LMS Labs live class servers with smart load balancing, so a class of 1 and a class of 500 get the same Full HD quality.
 
-## Pricing
+## What the Marketplace purchase includes
 
-Pay as you go from your LMS Labs credits. **1 credit (US$0.10) = 3 learner-hours (about 3.3¢ per learner-hour).** Trainers are never counted. One fee covers everything: Full HD video, recordings kept for 12 months, captions and translation, AI class summaries, AI note summaries, AI quizzes and every other feature. No subscription, no cap, and nothing to pay when you are not teaching.
+The Moodle Marketplace purchase (US$100, one-off) is the plugin itself: the activity with every feature listed below. The same plugin can instead be unlocked with 1,000 LMS Labs credits on lms-labs.com; you need only one of the two.
 
-Example: 3 learners in a 1-hour class = 1 credit; 30 learners for an hour = 10 credits (US$1.00).
+**The purchase does not include LMS Labs credits or any class time.** The live class service (audio, video, screen share, recordings, captions and translation, AI summaries and AI quizzes) runs on LMS Labs live class servers and is paid for separately, as you use it, with LMS Labs credits bought from LMS Labs. Without an LMS Labs account and credits the plugin installs and the activity can be set up, but classes cannot start.
+
+## How classes are paid for
+
+- **What you buy from LMS Labs:** credits, at https://lms-labs.com/pricing. Credits cost US$0.10 each and come in packs from 100 credits (US$10) to 100,000 credits (US$10,000). Credits do not expire, and one balance is shared by every LMS Labs plugin on the site.
+- **What a class costs:** 1 credit covers 3 learner-hours (about US$0.033 per learner per hour). Teachers are never counted. That one rate covers the class, including Full HD video, recordings kept for 12 months, captions and translation, AI class summaries and AI note summaries. Making an AI quiz from the slides uses credits from the same balance, and the class room shows how many each quiz used. There is no subscription and nothing to pay when you are not teaching.
+- **Examples:** 3 learners in a 1-hour class = 1 credit (US$0.10); 30 learners for an hour = 10 credits (US$1.00); 30 learners, 2 hours a day for 20 days = 400 credits (US$40).
+- **Free trial:** LMS Labs gives 500 free trial credits on request (form on https://lms-labs.com, "Request 500 Free Trial Credits"), which is about 1,500 learner-hours. Trial credits are ordinary credits and do not expire.
+- **Top-ups:** buy more credits at any time on lms-labs.com, or turn on automatic top-up there. The plugin's settings page and the activity page say when the site is not connected.
+
+## Getting started
+
+1. Install the plugin (below).
+2. Get LMS Labs credits for your site at https://lms-labs.com: request the 500 free trial credits, or buy a credit pack at https://lms-labs.com/pricing. Your Site ID is your Moodle site's identifier (normally its web address); LMS Labs emails the API key to the contact address you give.
+3. Enter the Site ID and API key once (see Setup step 2), and add an AI Virtual Classroom activity to a course.
 
 ## Setup (2 minutes)
 
 1. **Site administration → Plugins → Install plugins**: upload the ZIP and run the upgrade.
-2. Get a Site ID and API key from LMS Labs: buy credits at https://lms-labs.com/pricing (or ask for free trial credits on https://lms-labs.com). If LMS Labs Central Config already has them, you are done. If not, enter them once in **LMS Labs Central Config** (or in the AI Virtual Classroom settings if Central Config is not installed).
+2. Enter the LMS Labs Site ID and API key (see "Getting started" above for how to get them). If LMS Labs Central Config already has them, you are done. If not, enter them once in **LMS Labs Central Config** (or in the AI Virtual Classroom settings if Central Config is not installed).
 3. Make sure cron runs (it sends the recording emails) and outgoing email works.
 4. In a course, add an **AI Virtual Classroom** activity.
 
@@ -22,7 +36,7 @@ To present Word, Excel or PowerPoint files, enable a Moodle document converter (
 ## Requirements
 
 - Moodle™ 4.5 or later (tested on 4.5 to 5.3), PHP 8.1 or later, PostgreSQL or MySQL/MariaDB.
-- An LMS Labs account with credits (https://lms-labs.com). The plugin installs and runs without one, but classes cannot start until the site is connected.
+- An LMS Labs account with credits (https://lms-labs.com), bought separately from the Marketplace purchase. The plugin installs without one, but classes cannot start until the site is connected.
 - Optional: LMS Labs Central Config (`local_aiconfig`) to share one Site ID and API key across LMS Labs plugins; Client Portal (`local_clientportal`) 2.0.1 or later to see and invoice each client's AI usage.
 - Working cron and outgoing email (recording notifications).
 

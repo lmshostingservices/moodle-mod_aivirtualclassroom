@@ -1,5 +1,13 @@
 # Changes
 
+## 2.9.0 (2026121305)
+Changes asked for in the Moodle Marketplace review (MMRT-371), released 2026-12-12. Nothing to set up: upgrade as usual. Classes work as before.
+
+- **What you pay for, stated clearly.** The README now says what the Marketplace purchase includes (the plugin, not LMS Labs credits or class time), what classes cost (1 credit = US$0.10 = 3 learner-hours, credit packs from US$10), that AI quizzes use credits from the same balance, how the 500 free trial credits work, and how to get started.
+- **External Services instead of AJAX scripts.** Class token renewal, private notes autosave, the class picture and AI quiz making now use the plugin's Moodle External Services (`mod_aivirtualclassroom_renew_token`, `_save_notes`, `_save_avatar`, `_make_quiz`, in `db/services.php`), with the same access checks. `token.php`, `notes.php`, `avatar.php` and `quiz.php` are removed. Uploading slides stays a file upload (`slides.php`), and the signed webhook from the LMS Labs class service and the guest link stay as they were, because neither has a Moodle user session.
+- **Activity page on templates.** The activity page is rendered from the `mod_aivirtualclassroom/view` Mustache template, and the guest link copy buttons are an AMD module (`mod_aivirtualclassroom/guestlink`) instead of inline JavaScript. It looks the same.
+- Every class room script (`client/*.js`) carries the standard Moodle GPL header with copyright and licence.
+
 ## 2.8.2 (2026121304)
 No change to how the activity works. The automated checks no longer test Moodle 4.4, which this plugin does not support (it needs Moodle 4.5 or later). Nothing to do after upgrading.
 

@@ -1,0 +1,159 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_aivirtualclassroom/view
+
+    The AI Virtual Classroom activity page: schedule, join button, guest link, AI class summaries,
+    teacher tools and recordings.
+
+    Context variables required for this template:
+    * notconfigured - Why classes cannot start yet, empty when the site is connected
+    * schedule - When the class is scheduled
+    * ended - Whether the scheduled class has ended
+    * notopenyet - When students may join, if it is too early
+    * joinurl - Link to the class room
+    * guest - Guest invite link details (moderators)
+    * progress - The learner's progress against the completion rules
+    * summaries - AI class summaries
+    * tools - Buttons for notes export, breakout rooms and the attendance report
+    * canrecordings - Whether recordings may be seen
+    * recordings - Class recordings
+
+    Example context (json):
+    {
+        "notconfigured": "",
+        "schedule": "Scheduled for Friday, 12 December 2026, 9:00 AM (1 hour)",
+        "ended": false,
+        "joinurl": "https://example.com/mod/aivirtualclassroom/room.php?id=5",
+        "guest": {
+            "url": "https://example.com/mod/aivirtualclassroom/guest.php?id=5&k=abc",
+            "invite": "Join my class: https://example.com/mod/aivirtualclassroom/guest.php?id=5&k=abc",
+            "validity": "The link works from 8:45 AM until 11:00 AM.",
+            "renewbutton": "<button class=\"btn btn-secondary\">New guest link</button>"
+        },
+        "progress": "",
+        "hassummaries": true,
+        "summaries": [{"title": "Main room · 12/12/26, 10:00", "content": "We covered fractions."}],
+        "tools": [{"url": "https://example.com/mod/aivirtualclassroom/report.php?id=5", "label": "Attendance report",
+            "class": "btn-secondary"}],
+        "canrecordings": true,
+        "hasrecordings": true,
+        "recordings": [{"date": "Friday, 12 December 2026", "length": "58 mins", "size": "120 MB",
+            "watchurl": "https://example.com/mod/aivirtualclassroom/play.php?id=5&r=1",
+            "deleteurl": "https://example.com/mod/aivirtualclassroom/view.php?id=5&deleterec=1"}]
+    }
+}}
+<div class="mod_aivirtualclassroom-view">
+    {{#notconfigured}}
+        <div class="alert alert-warning" role="alert">{{notconfigured}}</div>
+    {{/notconfigured}}
+    {{#schedule}}
+        <p class="lead">{{schedule}}</p>
+    {{/schedule}}
+    {{#ended}}
+        <div class="alert alert-info" role="alert">{{#str}}sessionended, mod_aivirtualclassroom{{/str}}</div>
+    {{/ended}}
+    {{#notopenyet}}
+        <div class="alert alert-info" role="alert">{{notopenyet}}</div>
+    {{/notopenyet}}
+    {{#joinurl}}
+        <div class="mb-4 mt-2">
+            <a href="{{joinurl}}" class="btn btn-primary btn-lg">{{#str}}join, mod_aivirtualclassroom{{/str}}</a>
+        </div>
+    {{/joinurl}}
+
+    {{#guest}}
+        <div class="mod_aivirtualclassroom-guest mb-3" data-region="aivirtualclassroom-guestlink">
+            <label for="aivirtualclassroom-guestlink" class="form-label">{{#str}}guestlink, mod_aivirtualclassroom{{/str}}</label>
+            <div class="input-group mb-2">
+                <input type="text" readonly id="aivirtualclassroom-guestlink" class="form-control" value="{{url}}"
+                    data-action="selectall">
+                <button type="button" class="btn btn-outline-primary" data-action="copy" data-copy="link"
+                    data-label="{{#str}}copylink, mod_aivirtualclassroom{{/str}}"
+                    title="{{#str}}copylink, mod_aivirtualclassroom{{/str}}">
+                    {{#pix}}t/copy, core{{/pix}} <span>{{#str}}copylink, mod_aivirtualclassroom{{/str}}</span>
+                </button>
+                <button type="button" class="btn btn-primary" data-action="copy" data-copy="invite" data-invite="{{invite}}"
+                    data-label="{{#str}}guestinvite, mod_aivirtualclassroom{{/str}}"
+                    title="{{#str}}guestinvitecopied, mod_aivirtualclassroom{{/str}}">
+                    {{#pix}}t/email, core{{/pix}} <span>{{#str}}guestinvite, mod_aivirtualclassroom{{/str}}</span>
+                </button>
+            </div>
+            <div>
+                <span class="text-muted small me-2 mr-2">{{validity}}</span>
+                {{{renewbutton}}}
+            </div>
+        </div>
+    {{/guest}}
+
+    {{#progress}}
+        <p class="text-muted">{{progress}}</p>
+    {{/progress}}
+
+    {{#hassummaries}}
+        <div class="mod_aivirtualclassroom-summaries mb-4">
+            <h3 class="h5">{{#str}}aisummary, mod_aivirtualclassroom{{/str}}</h3>
+            {{#summaries}}
+                <div class="border rounded p-3 mb-2 bg-light">
+                    <div class="small text-muted mb-1">{{title}}</div>
+                    <div class="mod_aivirtualclassroom-summarytext">{{content}}</div>
+                </div>
+            {{/summaries}}
+            <p class="small text-muted">{{#str}}aisummarynote, mod_aivirtualclassroom{{/str}}</p>
+        </div>
+    {{/hassummaries}}
+
+    <div class="mb-4">
+        {{#tools}}
+            <a href="{{url}}" class="btn {{class}} mr-2 me-2 mb-2">{{label}}</a>
+        {{/tools}}
+    </div>
+
+    {{#canrecordings}}
+        <h3>{{#str}}recordings, mod_aivirtualclassroom{{/str}}</h3>
+        {{^hasrecordings}}
+            <p class="text-muted">{{#str}}norecordings, mod_aivirtualclassroom{{/str}}</p>
+        {{/hasrecordings}}
+        {{#hasrecordings}}
+            <table class="generaltable">
+                <thead>
+                    <tr>
+                        <th scope="col">{{#str}}date{{/str}}</th>
+                        <th scope="col">{{#str}}recordinglength, mod_aivirtualclassroom{{/str}}</th>
+                        <th scope="col">{{#str}}size{{/str}}</th>
+                        <th scope="col"><span class="sr-only visually-hidden">{{#str}}actions{{/str}}</span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {{#recordings}}
+                        <tr>
+                            <td>{{date}}</td>
+                            <td>{{length}}</td>
+                            <td>{{size}}</td>
+                            <td>
+                                <a href="{{watchurl}}" class="btn btn-sm btn-outline-primary">{{#str}}watchrecording, mod_aivirtualclassroom{{/str}}</a>
+                                {{#deleteurl}}
+                                    <a href="{{deleteurl}}" class="btn btn-sm btn-outline-danger">{{#str}}delete{{/str}}</a>
+                                {{/deleteurl}}
+                            </td>
+                        </tr>
+                    {{/recordings}}
+                </tbody>
+            </table>
+        {{/hasrecordings}}
+    {{/canrecordings}}
+</div>
