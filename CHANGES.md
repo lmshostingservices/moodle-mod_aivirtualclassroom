@@ -1,5 +1,16 @@
 # Changes
 
+## 2.9.1 (2026121306) - 2026-12-21
+Live captions catch up with the shared LMS Labs meeting client (Virtual Meeting release 2026-12-08.4). Nothing to set up: upgrade as usual. Business-only Virtual Meeting tools (agenda, brainstorm board, quick access, meeting minutes) are not part of the classroom and were not added.
+
+- **Captions keep working after a hiccup.** One failed phrase no longer switches accurate captions off for the rest of the class. After three failures in a row the browser's own captions take over for a minute, then accurate captions try again by themselves.
+- **Languages the caption service can't hear** (for example Zulu) use the browser's captions for that language only. Switching to another spoken language turns accurate captions back on.
+- **Short answers are captioned.** A one-word reply such as "Sí" or "Yes" is no longer dropped as a cough.
+- **Chinese:** Simplified and Traditional Chinese (zh-CN and zh-TW/zh-HK) count as different languages, so a learner reading Traditional Chinese gets a translation of a Simplified speaker, and the other way round.
+- **Spoken translation voices** are found for Filipino ("fil" or "tl") and Norwegian ("nb" or "no") whichever name the device uses.
+- Choosing "Original language" while a translation is on its way no longer leaves that line marked as waiting.
+- Private notes stop at 200,000 characters in the box, the same limit the server already applied.
+
 ## 2.9.0 (2026121305)
 Changes asked for in the Moodle Marketplace review (MMRT-371), released 2026-12-12. Nothing to set up: upgrade as usual. Classes work as before.
 
