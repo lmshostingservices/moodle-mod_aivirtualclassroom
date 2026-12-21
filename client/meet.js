@@ -4287,7 +4287,7 @@ const Notes = {
         C.exportUrl ? h('a', { class: 'lm-linkbtn', target: '_blank', href: C.exportUrl + '&type=shared' }, T('js_allsessions')) : ''),
       S.room.tx && S.room.tx.length ? h('p', { class: 'lm-muted' }, T('js_captiontranscriptsaresavedwith')) : '');
     } else {
-      const ta = h('textarea', { class: 'lm-notes', 'data-keep': 'mynotes', placeholder: T('js_privatenotesonlyyoucanseethese'), oninput: (e) => Notes.saveMine(e.target.value) });
+      const ta = h('textarea', { class: 'lm-notes', 'data-keep': 'mynotes', maxlength: 200000, placeholder: T('js_privatenotesonlyyoucanseethese'), oninput: (e) => Notes.saveMine(e.target.value) });
       ta.value = Notes.mine;
       body.append(ta, h('div', { class: 'row' },
         h('button', { onclick: () => download(`${C.title} - my notes.md`, `# ${C.title} — ${T('js_mynotes')}\n\n${Notes.mine}\n`) }, icon('download'), T('js_download')),
@@ -5014,7 +5014,7 @@ const CC = {
     return this.prefs.show || this.prefs.speak;
   },
   wantsTranslation(lang) {
-    return !!this.prefs.show && this.prefs.show.split('-')[0] !== String(lang).split('-')[0];
+    return !!this.prefs.show && langKey(this.prefs.show) !== langKey(lang);
   },
   onCaption(m) {
     // The language each person speaks, for "Hear only the translated voice". Only finished lines count (they carry
@@ -5036,8 +5036,12 @@ const CC = {
     }
     this.live.delete(m.cid);
     if (m.translated) {
-      // "Original language" chosen: keep captions exactly as spoken.
-      if (!this.prefs.show) return undefined;
+      // "Original language" chosen: keep captions exactly as spoken, and stop showing the line as waiting.
+      if (!this.prefs.show) {
+        const pendingLine = this.lines.find((l) => l.id === m.id) || this.history.find((l) => l.id === m.id);
+        if (pendingLine) pendingLine.pending = false;
+        return this.render();
+      }
       // Replace the original line we showed while waiting for the translation.
       // Update the original line in place, wherever it is. A late translation of an older line must never pull the
       // bubble back to a speaker who has already finished (that made captions jump between people).
@@ -5258,7 +5262,10 @@ const Voice = {
   pick(lang) {
     const voices = speechSynthesis.getVoices();
     const exact = voices.filter((v) => v.lang.replace('_', '-').toLowerCase() === lang.toLowerCase());
-    const base = voices.filter((v) => v.lang.toLowerCase().startsWith(lang.split('-')[0].toLowerCase()));
+    // Devices name some languages differently: Filipino voices can be "fil" or "tl" (Tagalog), Norwegian "nb" or "no".
+    const ALIAS = { fil: ['fil', 'tl'], tl: ['tl', 'fil'], nb: ['nb', 'no'], no: ['no', 'nb'] };
+    const bases = ALIAS[lang.split('-')[0].toLowerCase()] || [lang.split('-')[0].toLowerCase()];
+    const base = voices.filter((v) => bases.includes(v.lang.replace('_', '-').split('-')[0].toLowerCase()));
     const rank = (v) => (/(natural|neural|premium|enhanced|google|online)/i.test(v.name) ? 0 : 1);
     return [...exact, ...base].sort((a, b) => rank(a) - rank(b))[0] || null;
   },
@@ -5300,8 +5307,16 @@ function applyOrigVolume() {
 }
 
 // Phrase detector: cuts my microphone into phrases at natural pauses and sends each one for accurate recognition.
+// Same language for captions? Chinese counts as two: Simplified and Traditional (zh-TW, zh-HK) need converting.
+function langKey(l) {
+  l = String(l || '').toLowerCase();
+  const b = l.split('-')[0];
+  return b === 'zh' ? (/-(tw|hk|mo|hant)/.test(l) ? 'zh-hant' : 'zh-hans') : b;
+}
+
 const Phraser = {
   ctx: null, node: null, active: false, frames: [], pre: [], speaking: false, silence: 0, len: 0, floor: 0.004, queue: Promise.resolve(), seq: 0,
+  fails: 0, retry: 0, offLang: '',
   async start() {
     if (this.active || !S.mic) return;
     this.active = true;
@@ -5369,7 +5384,7 @@ const Phraser = {
     const frames = this.frames;
     this.frames = [];
     this.speaking = false;
-    if (this.len - this.silence < 450) return; // a cough or a click
+    if (this.len - this.silence < 300) return; // a cough or a click (short answers like "Sí" still count)
     const wav = toWav(frames);
     const seg = String(++this.seq);
     this.queue = this.queue.then(() => this.upload(wav, seg)); // in order, one at a time
@@ -5379,11 +5394,29 @@ const Phraser = {
       const r = await fetch(`${W}/asr?lang=${encodeURIComponent(CC.prefs.speak)}&seg=${seg}&cid=${encodeURIComponent(S.cid || '')}`, {
         method: 'POST', headers: { Authorization: 'Bearer ' + C.token, 'Content-Type': 'audio/wav' }, body: wav, signal: AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
       });
-      if (r.status === 409 || r.status === 502 || r.status === 404) {
-        CC.serverAsr = false; // fall back to the browser's own final lines
-        this.stop();
+      if (r.status === 422) {
+        // The server can't recognise this language (for example Zulu): use the browser's recogniser for it.
+        this.offLang = CC.prefs.speak;
+        this.off(0);
+      } else if (r.status === 409 || r.status === 502 || r.status === 404) {
+        this.failed();
+      } else {
+        this.fails = 0;
       }
-    } catch (e) { /* network blip: phrase lost, keep going */ }
+    } catch (e) {
+      this.failed(); // network blip: this phrase is lost
+    }
+  },
+  failed() {
+    // One bad phrase is not a reason to give up. After three in a row, use the browser's lines for a minute, then try again.
+    if (++this.fails >= 3) this.off(60000);
+  },
+  off(ms) {
+    CC.serverAsr = false; // fall back to the browser's own final lines
+    this.fails = 0;
+    this.stop();
+    clearTimeout(this.retry);
+    if (ms) this.retry = setTimeout(() => { CC.serverAsr = true; Recog.sync(); }, ms);
   },
 };
 function toWav(frames) {
@@ -5404,6 +5437,8 @@ const Recog = {
   sync() {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     const speaking = (S.ccOn || CC.need) && S.micOn;
+    // A new speaking language the server can recognise: switch server recognition back on.
+    if (Phraser.offLang && Phraser.offLang !== CC.prefs.speak) { Phraser.offLang = ''; CC.serverAsr = true; }
     // Accurate server recognition while someone is reading captions.
     if (speaking && CC.serverAsr) Phraser.start();
     else Phraser.stop();
